@@ -1,4 +1,4 @@
-#![allow(clippy::uninlined_format_args,clippy::match_like_matches_macro)]
+#![allow(clippy::uninlined_format_args, clippy::match_like_matches_macro)]
 use std::str::Chars;
 
 /// this is its own thing because it turns out to be easier to just collect the
@@ -53,9 +53,7 @@ impl<'a> Reader<'a> {
             '+' => ReaderToken::Plus,
             ':' => self.label(),
 
-            _ => {
-                panic!("unexpected start of token {}", start_c)
-            }
+            _ => ReaderToken::Invalid(start_c),
         };
         let token = Token::new(kind, self.token_len());
         self.reset_len();
@@ -167,5 +165,6 @@ pub enum ReaderToken {
     Hex,
     Literal,
     Raw,
+    Invalid(char),
     Label,
 }

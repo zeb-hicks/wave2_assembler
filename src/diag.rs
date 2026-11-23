@@ -1,13 +1,10 @@
-use core::fmt;
-use std::mem;
-
 use crate::{lexer::Span, source::Source};
+use core::fmt;
+use std::ops::Range;
 
 pub struct Context {
     source: Source,
     diags: Vec<Diagnostic>,
-    /// whether this has ever had any errors
-    had_errs: bool,
 }
 
 impl Context {
@@ -15,7 +12,6 @@ impl Context {
         Self {
             source,
             diags: Vec::new(),
-            had_errs: false,
         }
     }
 
@@ -25,21 +21,35 @@ impl Context {
 
     pub fn add_diag(&mut self, diag: Diagnostic) {
         self.diags.push(diag);
-        self.had_errs = true;
     }
 
-    pub fn had_errs(&mut self) -> bool {
-        self.had_errs
+    pub fn diagnostic_count(&self) -> usize {
+        self.diags.len()
     }
 
-    pub fn emit_errs(&mut self) {
-        // replace the current diagnostics with an empty list and then process them
-        // this is done to be able to pass ctx to format
-        let diags = mem::take(&mut self.diags);
+    pub fn has_errors(&self) -> bool {
+        !self.diags.is_empty()
+    }
 
-        for d in diags {
-            println!("ERROR: {}", d.format(self));
-        }
+    pub fn has_errors_since(&self, count: usize) -> bool {
+        self.diags.len() > count
+    }
+
+    pub fn formatted_diagnostics_with_spans(&self) -> Vec<(String, String, Range<usize>)> {
+        self.diags
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.format(self),
+                    diagnostic.message().to_owned(),
+                    diagnostic.span.low() as usize..diagnostic.span.high() as usize,
+                )
+            })
+            .collect()
+    }
+
+    pub fn format_diagnostic(&self, diagnostic: &Diagnostic) -> String {
+        diagnostic.format(self)
     }
 
     /// gets the 1-indexed line and column of the start of the given span
@@ -112,6 +122,10 @@ impl Diagnostic {
 
     pub fn span(&self) -> Span {
         self.span
+    }
+
+    pub fn message(&self) -> &str {
+        &self.msg
     }
 
     fn format(&self, ctx: &Context) -> String {

@@ -1,17 +1,26 @@
 use std::collections::HashMap;
 
-use crate::{diag::Diagnostic, instruction::{Instruction, InstructionKind, OpSize, RegSelector, ShiftAmount}, lexer::Span};
+use crate::{
+    diag::Diagnostic,
+    instruction::{Instruction, InstructionKind, OpSize, RegSelector, ShiftAmount},
+    lexer::Span,
+};
 
-pub fn gen(insts: &[Instruction]) -> Result<Vec<u16>, Diagnostic> {
+pub fn gen_with_source_map(
+    insts: &[Instruction],
+) -> Result<(Vec<u16>, Vec<(u32, u16)>), Vec<Diagnostic>> {
     // insts.iter().flat_map(|i| gen_inst(*i)).collect()
     let mut code = Vec::new();
     let mut gis: Vec<(u16, GI)> = Vec::new();
     let mut addr = 0x40;
+    let mut source_map = Vec::new();
+    let mut diagnostics = Vec::new();
 
     let mut labels: HashMap<u64, u16> = HashMap::new();
 
     for inst in insts.iter() {
         let span = inst.span();
+        source_map.push((span.low(), addr));
         let inst_code = gen_inst(inst.clone());
 
         // Collect all the labels
@@ -20,19 +29,18 @@ pub fn gen(insts: &[Instruction]) -> Result<Vec<u16>, Diagnostic> {
             match inst {
                 GI::LabelDefinition(label) => {
                     if labels.contains_key(label) {
-                        return Err(Diagnostic::new(
-                            format!("Duplicate label: {}", label),
-                            span,
-                        ));
+                        diagnostics
+                            .push(Diagnostic::new(format!("Duplicate label: {}", label), span));
+                    } else {
+                        labels.insert(*label, addr);
                     }
-                    labels.insert(*label, addr);
-                },
-                GI::JumpToLabel(_) => {
+                }
+                GI::JumpToLabel(_, _) => {
                     addr += 1;
-                },
-                GI::LabelLiteral(_) => {
+                }
+                GI::LabelLiteral(_, _) => {
                     addr += 1;
-                },
+                }
                 _ => {
                     addr += 1;
                 }
@@ -45,79 +53,71 @@ pub fn gen(insts: &[Instruction]) -> Result<Vec<u16>, Diagnostic> {
 
     for (_addr, inst) in gis.iter() {
         match inst {
-            GI::JumpToLabel(label) => {
+            GI::JumpToLabel(label, span) => {
                 if let Some(addr) = labels.get(label) {
                     code.push(*addr);
                 } else {
-                    return Err(Diagnostic::new(
+                    diagnostics.push(Diagnostic::new(
                         format!("Undefined label: {}", label),
-                        Span::DUMMY,
+                        *span,
                     ));
+                    code.push(0);
                 }
-            },
-            GI::LabelLiteral(label) => {
+            }
+            GI::LabelLiteral(label, span) => {
                 if let Some(addr) = labels.get(label) {
                     code.push(*addr);
                 } else {
-                    return Err(Diagnostic::new(
+                    diagnostics.push(Diagnostic::new(
                         format!("Undefined label: {}", label),
-                        Span::DUMMY,
+                        *span,
                     ));
+                    code.push(0);
                 }
-            },
+            }
             GI::Instruction(inst) => {
                 code.push(*inst);
-            },
+            }
             _ => {}
         }
     }
 
-    Ok(code)
+    if diagnostics.is_empty() {
+        Ok((code, source_map))
+    } else {
+        Err(diagnostics)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum GI {
     Instruction(u16),
     LabelDefinition(u64),
-    LabelLiteral(u64),
-    JumpToLabel(u64),
+    LabelLiteral(u64, Span),
+    JumpToLabel(u64, Span),
 }
 
 fn gen_inst(inst: Instruction) -> Vec<GI> {
     use InstructionKind::*;
+    let span = inst.span();
     match *inst.kind() {
         LabelDefinition { label } => {
             vec![GI::LabelDefinition(label)]
-        },
+        }
         LabelJump { label } => {
-            vec![GI::JumpToLabel(label)]
-        },
+            vec![GI::JumpToLabel(label, span)]
+        }
         LabelLiteral { label } => {
-            vec![GI::LabelLiteral(label)]
-        },
+            vec![GI::LabelLiteral(label, span)]
+        }
         Nop => {
-            vec![GI::Instruction(op_from_parts(
-                0,
-                0,
-                1,
-                opcode::SYSTEM,
-            ))]
+            vec![GI::Instruction(op_from_parts(0, 0, 1, opcode::SYSTEM))]
         }
         Halt => {
-            vec![GI::Instruction(op_from_parts(
-                0,
-                0,
-                0,
-                opcode::SYSTEM,
-            ))]
+            vec![GI::Instruction(op_from_parts(0, 0, 0, opcode::SYSTEM))]
         }
         Sleep { ticks } => {
-            vec![GI::Instruction(op_from_parts(
-                0,
-                ticks,
-                1,
-                opcode::SYSTEM,
-            ))]
+            vec![GI::Instruction(op_from_parts(0, ticks, 1, opcode::SYSTEM))]
         }
         Sleep8L { src } => {
             vec![GI::Instruction(op_from_parts(
@@ -215,22 +215,54 @@ fn gen_inst(inst: Instruction) -> Vec<GI> {
             wselect_ops::WMOVE | src.selector().bits() << 2,
             opcode::WSELECT,
         ))],
-        Add            { size, src, dst } => vec![GI::Instruction(math_op(math_ops::ADD,          size, src, dst))],
-        Sub            { size, src, dst } => vec![GI::Instruction(math_op(math_ops::SUB,          size, src, dst))],
-        RSub           { size, src, dst } => vec![GI::Instruction(math_op(math_ops::RSUB,         size, src, dst))],
-        Eq             { size, src, dst } => vec![GI::Instruction(math_op(math_ops::EQ,           size, src, dst))],
-        Carry          { size, src, dst } => vec![GI::Instruction(math_op(math_ops::CARRY,        size, src, dst))],
-        LessU          { size, src, dst } => vec![GI::Instruction(math_op(math_ops::LESS_U,       size, src, dst))],
-        GreaterU       { size, src, dst } => vec![GI::Instruction(math_op(math_ops::GREATER_U,    size, src, dst))],
-        NotEq          { size, src, dst } => vec![GI::Instruction(math_op(math_ops::NOTEQ,        size, src, dst))],
-        AddSaturate    { size, src, dst } => vec![GI::Instruction(math_op(math_ops::ADD_SAT,      size, src, dst))],
-        SubSaturate    { size, src, dst } => vec![GI::Instruction(math_op(math_ops::SUB_SAT,      size, src, dst))],
-        SubRevSaturate { size, src, dst } => vec![GI::Instruction(math_op(math_ops::RSUB_SAT,     size, src, dst))],
-        GreaterEqU     { size, src, dst } => vec![GI::Instruction(math_op(math_ops::GREATER_EQ_U, size, src, dst))],
-        AddOver        { size, src, dst } => vec![GI::Instruction(math_op(math_ops::ADD_OVER,     size, src, dst))],
-        SubOver        { size, src, dst } => vec![GI::Instruction(math_op(math_ops::SUB_OVER,     size, src, dst))],
-        RSubOver       { size, src, dst } => vec![GI::Instruction(math_op(math_ops::RSUB_OVER,    size, src, dst))],
-        LessEqU        { size, src, dst } => vec![GI::Instruction(math_op(math_ops::LESS_EQ_U,    size, src, dst))],
+        Add { size, src, dst } => vec![GI::Instruction(math_op(math_ops::ADD, size, src, dst))],
+        Sub { size, src, dst } => vec![GI::Instruction(math_op(math_ops::SUB, size, src, dst))],
+        RSub { size, src, dst } => vec![GI::Instruction(math_op(math_ops::RSUB, size, src, dst))],
+        Eq { size, src, dst } => vec![GI::Instruction(math_op(math_ops::EQ, size, src, dst))],
+        Carry { size, src, dst } => vec![GI::Instruction(math_op(math_ops::CARRY, size, src, dst))],
+        LessU { size, src, dst } => {
+            vec![GI::Instruction(math_op(math_ops::LESS_U, size, src, dst))]
+        }
+        GreaterU { size, src, dst } => vec![GI::Instruction(math_op(
+            math_ops::GREATER_U,
+            size,
+            src,
+            dst,
+        ))],
+        NotEq { size, src, dst } => vec![GI::Instruction(math_op(math_ops::NOTEQ, size, src, dst))],
+        AddSaturate { size, src, dst } => {
+            vec![GI::Instruction(math_op(math_ops::ADD_SAT, size, src, dst))]
+        }
+        SubSaturate { size, src, dst } => {
+            vec![GI::Instruction(math_op(math_ops::SUB_SAT, size, src, dst))]
+        }
+        SubRevSaturate { size, src, dst } => {
+            vec![GI::Instruction(math_op(math_ops::RSUB_SAT, size, src, dst))]
+        }
+        GreaterEqU { size, src, dst } => vec![GI::Instruction(math_op(
+            math_ops::GREATER_EQ_U,
+            size,
+            src,
+            dst,
+        ))],
+        AddOver { size, src, dst } => {
+            vec![GI::Instruction(math_op(math_ops::ADD_OVER, size, src, dst))]
+        }
+        SubOver { size, src, dst } => {
+            vec![GI::Instruction(math_op(math_ops::SUB_OVER, size, src, dst))]
+        }
+        RSubOver { size, src, dst } => vec![GI::Instruction(math_op(
+            math_ops::RSUB_OVER,
+            size,
+            src,
+            dst,
+        ))],
+        LessEqU { size, src, dst } => vec![GI::Instruction(math_op(
+            math_ops::LESS_EQ_U,
+            size,
+            src,
+            dst,
+        ))],
         HorizontalAdd { src, dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
             src.idx(),
@@ -249,7 +281,7 @@ fn gen_inst(inst: Instruction) -> Vec<GI> {
             spec_ops::MULTIPLY_LOW,
             opcode::SPECOP,
         ))],
-        MultiplyHigh { src, dst }  => vec![GI::Instruction(op_from_parts(
+        MultiplyHigh { src, dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
             src.idx(),
             spec_ops::MULTIPLY_HIGH,
@@ -267,9 +299,19 @@ fn gen_inst(inst: Instruction) -> Vec<GI> {
             spec_ops::RECIPROCAL_DIVIDE,
             opcode::SPECOP,
         ))],
-        ShiftLeft { size, dst, amount } => vec![GI::Instruction(shift_op(shift_ops::LEFT_SHIFT, size, dst, amount))],
+        ShiftLeft { size, dst, amount } => vec![GI::Instruction(shift_op(
+            shift_ops::LEFT_SHIFT,
+            size,
+            dst,
+            amount,
+        ))],
         ShiftRightLogical { size, dst, amount } => {
-            vec![GI::Instruction(shift_op(shift_ops::LOGICAL_RIGHT_SHIFT, size, dst, amount))]
+            vec![GI::Instruction(shift_op(
+                shift_ops::LOGICAL_RIGHT_SHIFT,
+                size,
+                dst,
+                amount,
+            ))]
         }
         ShiftRightArithmetic { size, dst, amount } => {
             vec![GI::Instruction(shift_op(
@@ -280,10 +322,20 @@ fn gen_inst(inst: Instruction) -> Vec<GI> {
             ))]
         }
         RotateLeft { size, dst, amount } => {
-            vec![GI::Instruction(shift_op(shift_ops::ROTATE_LEFT, size, dst, amount))]
+            vec![GI::Instruction(shift_op(
+                shift_ops::ROTATE_LEFT,
+                size,
+                dst,
+                amount,
+            ))]
         }
         RotateRight { size, dst, amount } => {
-            vec![GI::Instruction(shift_op(shift_ops::ROTATE_RIGHT, size, dst, amount))]
+            vec![GI::Instruction(shift_op(
+                shift_ops::ROTATE_RIGHT,
+                size,
+                dst,
+                amount,
+            ))]
         }
         And { src, dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
@@ -325,45 +377,45 @@ fn gen_inst(inst: Instruction) -> Vec<GI> {
             dst.idx(),
             0,
             bit_ops::NOT_DST,
-            opcode::BITOP
+            opcode::BITOP,
         ))],
         NotSrc { src, dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
             src.idx(),
             bit_ops::NOT_SRC,
-            opcode::BITOP
+            opcode::BITOP,
         ))],
         SrcAndNotDst { src, dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
             src.idx(),
             bit_ops::SRC_AND_NOT_DST,
-            opcode::BITOP
+            opcode::BITOP,
         ))],
         NotSrcAndDst { src, dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
             src.idx(),
             bit_ops::NOT_SRC_AND_DST,
-            opcode::BITOP
+            opcode::BITOP,
         ))],
         SrcOrNotDst { src, dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
             src.idx(),
             bit_ops::SRC_OR_NOT_DST,
-            opcode::BITOP
+            opcode::BITOP,
         ))],
         NotSrcOrDst { src, dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
             src.idx(),
             bit_ops::NOT_SRC_OR_DST,
-            opcode::BITOP
+            opcode::BITOP,
         ))],
         All { dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
             0,
             bit_ops::ALL,
-            opcode::BITOP
+            opcode::BITOP,
         ))],
-        Zero { dst} => vec![GI::Instruction(op_from_parts(
+        Zero { dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
             dst.idx(),
             bit_ops::XOR,
@@ -373,7 +425,7 @@ fn gen_inst(inst: Instruction) -> Vec<GI> {
             dst.idx(),
             0,
             bit_ops::ONE,
-            opcode::BITOP
+            opcode::BITOP,
         ))],
         Swap { src, dst } => vec![GI::Instruction(op_from_parts(
             dst.idx(),
@@ -473,11 +525,11 @@ mod bit_ops {
     pub(super) const ALL: u8 = 0xf;
 
     pub(super) const AND: u8 = 0x8;
-    pub(super) const OR:  u8 = 0xe;
+    pub(super) const OR: u8 = 0xe;
     pub(super) const XOR: u8 = 0x6;
 
     pub(super) const NAND: u8 = 0x7;
-    pub(super) const NOR:  u8 = 0x1;
+    pub(super) const NOR: u8 = 0x1;
     pub(super) const XNOR: u8 = 0x9;
 
     pub(super) const SWAP: u8 = 0xA;

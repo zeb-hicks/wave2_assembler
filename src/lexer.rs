@@ -1,7 +1,10 @@
 #![allow(clippy::uninlined_format_args)]
 use std::fmt::Display;
 
-use crate::{diag::Diagnostic, reader::{Reader, ReaderToken}};
+use crate::{
+    diag::Diagnostic,
+    reader::{Reader, ReaderToken},
+};
 
 /// this is a different thing from reader to be able to easily separate
 /// the splitting and the getting source mechanisms
@@ -39,17 +42,31 @@ impl<'a> Lexer<'a> {
                 ReaderToken::Ident => Ok(Ident(self.src[start_pos..self.pos].to_string())),
                 ReaderToken::Number => match self.src[start_pos..self.pos].parse::<u16>() {
                     Ok(num) => Ok(Number(num)),
-                    Err(_) => Err(format!("Invalid 16-bit number: {}", &self.src[start_pos..self.pos])),
+                    Err(_) => Err(format!(
+                        "Invalid 16-bit number: {}",
+                        &self.src[start_pos..self.pos]
+                    )),
                 },
-                ReaderToken::Hex => match u16::from_str_radix(&self.src[(start_pos+1)..self.pos], 16) {
-                    Ok(num) => Ok(Number(num)),
-                    Err(_) => Err(format!("Invalid 16-bit hex: {}", &self.src[(start_pos+1)..self.pos])),
-                },
-                ReaderToken::Literal => Ok(Literal),
-                ReaderToken::Raw => match u16::from_str_radix(&self.src[start_pos..self.pos].to_string(), 16) {
-                    Ok(raw) => Ok(Raw(raw)),
-                    Err(_) => Err(format!("Error parsing literal: {}", &self.src[start_pos..self.pos])),
+                ReaderToken::Hex => {
+                    match u16::from_str_radix(&self.src[(start_pos + 1)..self.pos], 16) {
+                        Ok(num) => Ok(Number(num)),
+                        Err(_) => Err(format!(
+                            "Invalid 16-bit hex: {}",
+                            &self.src[(start_pos + 1)..self.pos]
+                        )),
+                    }
                 }
+                ReaderToken::Literal => Ok(Literal),
+                ReaderToken::Raw => {
+                    match u16::from_str_radix(&self.src[start_pos..self.pos].to_string(), 16) {
+                        Ok(raw) => Ok(Raw(raw)),
+                        Err(_) => Err(format!(
+                            "Error parsing literal: {}",
+                            &self.src[start_pos..self.pos]
+                        )),
+                    }
+                }
+                ReaderToken::Invalid(character) => Err(format!("invalid character `{character}`")),
                 ReaderToken::EoF => Ok(EoF),
                 ReaderToken::Comma => Ok(Comma),
                 ReaderToken::Dot => Ok(Dot),
@@ -72,10 +89,12 @@ impl<'a> Lexer<'a> {
             };
             let kind = match kind {
                 Ok(kind) => kind,
-                Err(err) => return Err(Diagnostic::new(
-                    format!("Invalid token: {}", err),
-                    Span::new(start_pos as u32, self.pos as u32),
-                )),
+                Err(err) => {
+                    return Err(Diagnostic::new(
+                        format!("Invalid token: {}", err),
+                        Span::new(start_pos as u32, self.pos as u32),
+                    ))
+                }
             };
 
             self.last_token = Some(next.kind());

@@ -10,12 +10,12 @@ use crate::{
         InstructionKind, MemoryOperand, OpSize, RegSelector, SetRegSelector, SetSelector,
         ShiftAmount, SwizzleRegSelector, SwizzleSelector, MAX_REG_IDX,
     },
-    lexer::{Lexer, Token, LexerToken},
+    lexer::{Lexer, LexerToken, Token},
 };
 
 pub enum ParserSection {
     Memory,
-    Code
+    Code,
 }
 
 pub struct Parser<'a> {
@@ -31,42 +31,42 @@ pub fn hash_label(label: &str) -> u64 {
 }
 
 impl<'a> Parser<'a> {
-    pub fn new(src: &'a str) -> Result<Self, Diagnostic> {
+    pub fn new(src: &'a str, ctx: &mut Context) -> Self {
         let mut lexer = Lexer::new(src);
-        let current = match lexer.next_token() {
-            Ok(token) => token,
-            Err(err) => {
-                return Err(err);
-            }
-        };
+        let current = Self::next_token(&mut lexer, ctx);
         let section = ParserSection::Code;
-        Ok(Self { lexer, current, section })
+        Self {
+            lexer,
+            current,
+            section,
+        }
     }
 
     fn parse_section(&mut self, ctx: &mut Context) -> Result<(), Diagnostic> {
-        let section_label = self.expect_ident().map_err(|d| ctx.add_diag(d));
-        let section_str = section_label.clone().map(|s| s.to_lowercase());
-        match section_str.as_deref() {
-            Ok("code") => {
+        let section_span = self.current.span();
+        let section_label = self.expect_ident()?;
+        match section_label.to_ascii_lowercase().as_str() {
+            "code" => {
                 self.section = ParserSection::Code;
                 self.bump(ctx);
             }
-            Ok("memory") => {
+            "memory" => {
                 self.section = ParserSection::Memory;
                 self.bump(ctx);
             }
             _ => {
-                self.bump(ctx);
                 ctx.add_diag(Diagnostic::new(
                     format!("Invalid section declaration {:?}", section_label),
-                    self.current.span()
+                    section_span,
                 ));
+                self.bump(ctx);
             }
         }
-        return Ok(());
+        Ok(())
     }
 
     pub fn parse_inst(&mut self, ctx: &mut Context) -> Result<Vec<Instruction>, Diagnostic> {
+        let diagnostic_count = ctx.diagnostic_count();
         // eat all newlines before an instruction to ignore empty lines
         // whitespace is ignored entirely, so it does not need to be considered
         while matches!(self.current.kind(), LexerToken::Newline) {
@@ -76,18 +76,21 @@ impl<'a> Parser<'a> {
         if self.current.kind() == &LexerToken::EoF {
             return Ok(vec![]);
         }
+        let parsing_start = self.current.span().low();
 
         if self.current.kind() == &LexerToken::Dot {
             // Start of a section definition
             self.bump(ctx);
             self.parse_section(ctx)?;
+            if ctx.has_errors_since(diagnostic_count) {
+                self.recover_to_next_instruction(parsing_start, ctx);
+                return Ok(vec![]);
+            }
         }
 
         while matches!(self.section, ParserSection::Memory) {
             match self.current.kind() {
-                LexerToken::Number(_) |
-                LexerToken::Ident(_) |
-                LexerToken::Newline => {
+                LexerToken::Number(_) | LexerToken::Ident(_) | LexerToken::Newline => {
                     self.bump(ctx);
                 }
                 LexerToken::Dot => {
@@ -97,8 +100,9 @@ impl<'a> Parser<'a> {
                 _ => {
                     ctx.add_diag(Diagnostic::new(
                         format!("Invalid token in memory region"),
-                        self.current.span()
+                        self.current.span(),
                     ));
+                    self.recover_to_next_instruction(parsing_start, ctx);
                     return Ok(vec![]);
                 }
             }
@@ -106,6 +110,10 @@ impl<'a> Parser<'a> {
 
         while matches!(self.current.kind(), LexerToken::Newline) {
             self.bump(ctx);
+        }
+        if ctx.has_errors_since(diagnostic_count) {
+            self.recover_to_next_instruction(parsing_start, ctx);
+            return Ok(vec![]);
         }
 
         if self.current.kind() == &LexerToken::Literal {
@@ -125,7 +133,9 @@ impl<'a> Parser<'a> {
             self.bump(ctx);
 
             return Ok(vec![Instruction::new(
-                InstructionKind::LabelDefinition { label: hash_label(&label) },
+                InstructionKind::LabelDefinition {
+                    label: hash_label(&label),
+                },
                 span,
             )]);
         }
@@ -150,9 +160,9 @@ impl<'a> Parser<'a> {
                 // =========
                 // math ops
                 // =========
-                "add"  => self.parse_add(ctx, AddMode::Normal)?,
+                "add" => self.parse_add(ctx, AddMode::Normal)?,
                 "adds" => self.parse_add(ctx, AddMode::Saturate)?,
-                "sub"  => self.parse_sub(ctx, SubMode::Normal)?,
+                "sub" => self.parse_sub(ctx, SubMode::Normal)?,
                 "subs" => self.parse_sub(ctx, SubMode::Saturate)?,
                 "eq" | "equ" => self.parse_cmp(ctx, CmpMode::Eq)?,
                 "ne" | "neq" => self.parse_cmp(ctx, CmpMode::Neq)?,
@@ -219,7 +229,9 @@ impl<'a> Parser<'a> {
                 // special ops
                 // ============
                 "hadd" => self.parse_spec(ctx, SpecOpMode::HorizontalAdd)?,
-                "mul" | "mults" | "multisat" => self.parse_spec(ctx, SpecOpMode::MultiplySaturate)?,
+                "mul" | "mults" | "multisat" => {
+                    self.parse_spec(ctx, SpecOpMode::MultiplySaturate)?
+                }
                 "mlo" | "multl" | "multlow" => self.parse_spec(ctx, SpecOpMode::MultiplyLow)?,
                 "mhi" | "multh" | "multhigh" => self.parse_spec(ctx, SpecOpMode::MultiplyHigh)?,
                 "div" | "divide" => self.parse_spec(ctx, SpecOpMode::Divide)?,
@@ -259,11 +271,8 @@ impl<'a> Parser<'a> {
         };
 
         let ret = inner();
-        // eat until newline to prevent cascading errors
-        if ctx.had_errs() {
-            while !matches!(self.current.kind(), LexerToken::Newline | LexerToken::EoF) {
-                self.bump(ctx);
-            }
+        if ctx.has_errors_since(diagnostic_count) {
+            self.recover_to_next_instruction(span_start.low(), ctx);
         }
 
         if ret.is_err() {
@@ -278,7 +287,132 @@ impl<'a> Parser<'a> {
         Ok(ret)
     }
 
+    pub fn at_eof(&self) -> bool {
+        self.current.kind() == &LexerToken::EoF
+    }
+
+    pub fn recover_to_next_instruction(&mut self, after: u32, ctx: &mut Context) {
+        while !matches!(self.current.kind(), LexerToken::Newline | LexerToken::EoF) {
+            if self.current.span().low() > after && self.is_instruction_start() {
+                return;
+            }
+            self.bump(ctx);
+        }
+    }
+
+    fn is_instruction_start(&self) -> bool {
+        const MNEMONICS: &[&str] = &[
+            "mov",
+            "move",
+            "swi",
+            "swizzle",
+            "wmov",
+            "wmove",
+            "wswap",
+            "wadd",
+            "wsub",
+            "add",
+            "adds",
+            "sub",
+            "subs",
+            "eq",
+            "equ",
+            "ne",
+            "neq",
+            "carry",
+            "lt",
+            "gt",
+            "le",
+            "lte",
+            "ge",
+            "gte",
+            "ado",
+            "addo",
+            "addover",
+            "suo",
+            "subo",
+            "subover",
+            "rso",
+            "rsuo",
+            "rsubo",
+            "rsubover",
+            "lsl",
+            "asl",
+            "rol",
+            "asr",
+            "lsr",
+            "ror",
+            "all",
+            "zero",
+            "one",
+            "swp",
+            "swap",
+            "nsrc",
+            "notsrc",
+            "ndst",
+            "notdst",
+            "notdest",
+            "sand",
+            "srcandnotdst",
+            "nsad",
+            "notsrcanddst",
+            "sond",
+            "srcornotdst",
+            "nsod",
+            "notsrcordst",
+            "and",
+            "or",
+            "xor",
+            "nand",
+            "nor",
+            "xnor",
+            "hadd",
+            "mul",
+            "mults",
+            "multisat",
+            "mlo",
+            "multl",
+            "multlow",
+            "mhi",
+            "multh",
+            "multhigh",
+            "div",
+            "divide",
+            "rdiv",
+            "rdivide",
+            "nop",
+            "hlt",
+            "halt",
+            "slp",
+            "sleep",
+            "skip",
+            "skip1",
+            "skip2",
+            "skip3",
+            "skip4",
+            "set",
+            "set1",
+            "set2",
+            "set3",
+            "set4",
+            "jmp",
+            "jump",
+            "je",
+            "jeq",
+            "jc",
+            "jcp",
+            "jne",
+            "jnc",
+            "jcc",
+        ];
+        let LexerToken::Ident(name) = self.current.kind() else {
+            return false;
+        };
+        MNEMONICS.contains(&name.to_ascii_lowercase().as_str())
+    }
+
     fn parse_zero(&mut self, ctx: &mut Context) -> Result<Vec<Instruction>, ()> {
+        let instruction_span = self.current.span();
         self.bump(ctx);
         let span_start = self.current.span();
 
@@ -296,42 +430,37 @@ impl<'a> Parser<'a> {
 
         let kind = InstructionKind::Zero { dst: dst };
 
-        let span = match Span::between(span_start, self.current.span()) {
-            Ok(span) => span,
-            Err(_) => {
-                ctx.add_diag(Diagnostic::new(
-                    String::from("bad span for Zero instruction"),
-                    self.current.span(),
-                ));
-                Span::DUMMY
-            }
-        };
+        let span = Span::between(instruction_span, span_start).unwrap_or(instruction_span);
 
-        Ok(vec![Instruction::new(
-            kind,
-            span
-        )])
+        Ok(vec![Instruction::new(kind, span)])
     }
 
     fn parse_skip(&mut self, ctx: &mut Context, count: usize) -> Vec<Instruction> {
+        let instruction_span = self.current.span();
         self.bump(ctx);
 
-        vec![Instruction::new(InstructionKind::Raw { val: match count {
-            1 => 0x0fd6,
-            2 => 0x0f96,
-            3 => 0x0f56,
-            4 => 0x0f16,
-            _ => {
-                ctx.add_diag(Diagnostic::new(
-                    format!("invalid skip count `{count}`"),
-                    self.current.span(),
-                ));
-                0x0fd6 // Default to skip1 so parsing can continue
-            }
-        } }, self.current.span())]
+        vec![Instruction::new(
+            InstructionKind::Raw {
+                val: match count {
+                    1 => 0x0fd6,
+                    2 => 0x0f96,
+                    3 => 0x0f56,
+                    4 => 0x0f16,
+                    _ => {
+                        ctx.add_diag(Diagnostic::new(
+                            format!("invalid skip count `{count}`"),
+                            self.current.span(),
+                        ));
+                        0x0fd6 // Default to skip1 so parsing can continue
+                    }
+                },
+            },
+            instruction_span,
+        )]
     }
 
     fn parse_set(&mut self, ctx: &mut Context, count: usize) -> Vec<Instruction> {
+        let instruction_span = self.current.span();
         self.bump(ctx);
 
         // First operand must be a writeable register
@@ -351,19 +480,24 @@ impl<'a> Parser<'a> {
 
         // Construct the store instruction (load reg.xyzw, [ri.x+])
         let reg = (dst.idx() as u16) << 12;
-        let mut ivec = vec![Instruction::new(InstructionKind::Raw { val: match count {
-            1 => 0xfd6 | reg,
-            2 => 0xf96 | reg,
-            3 => 0xf56 | reg,
-            4 => 0xf16 | reg,
-            _ => {
-                ctx.add_diag(Diagnostic::new(
-                    format!("invalid set count `{count}`"),
-                    self.current.span(),
-                ));
-                0xfd6 | reg // Default to set1 so parsing can continue
-            }
-        } }, self.current.span())];
+        let mut ivec = vec![Instruction::new(
+            InstructionKind::Raw {
+                val: match count {
+                    1 => 0xfd6 | reg,
+                    2 => 0xf96 | reg,
+                    3 => 0xf56 | reg,
+                    4 => 0xf16 | reg,
+                    _ => {
+                        ctx.add_diag(Diagnostic::new(
+                            format!("invalid set count `{count}`"),
+                            instruction_span,
+                        ));
+                        0xfd6 | reg // Default to set1 so parsing can continue
+                    }
+                },
+            },
+            instruction_span,
+        )];
 
         // Parse in the literal values
         for _ in 0..count {
@@ -375,13 +509,13 @@ impl<'a> Parser<'a> {
             }
             match self.current.kind() {
                 LexerToken::Label(label) => {
-                    ivec.push(
-                        Instruction::new(
-                            InstructionKind::LabelLiteral { label: hash_label(label) },
-                            self.current.span(),
-                        )
-                    );
-                },
+                    ivec.push(Instruction::new(
+                        InstructionKind::LabelLiteral {
+                            label: hash_label(label),
+                        },
+                        self.current.span(),
+                    ));
+                }
                 LexerToken::Number(v) => {
                     let v = *v;
                     ivec.push(Instruction::new(
@@ -436,18 +570,17 @@ impl<'a> Parser<'a> {
                     self.current.span(),
                 ),
             },
-            self.current.span(),
+            span_start,
         );
 
         self.bump(ctx);
 
+        let operand_span = self.current.span();
         let k = match &self.current.kind() {
-            LexerToken::Label(label) => {
-                InstructionKind::LabelJump { label: hash_label(label) }
+            LexerToken::Label(label) => InstructionKind::LabelJump {
+                label: hash_label(label),
             },
-            LexerToken::Number(num) => {
-                InstructionKind::Raw { val: *num }
-            },
+            LexerToken::Number(num) => InstructionKind::Raw { val: *num },
             _ => {
                 ctx.add_diag(Diagnostic::new(
                     String::from("expected a number as jump offset"),
@@ -459,21 +592,7 @@ impl<'a> Parser<'a> {
 
         self.bump(ctx);
 
-        let span = match Span::between(span_start, self.current.span()) {
-            Ok(span) => span,
-            Err(_) => {
-                ctx.add_diag(Diagnostic::new(
-                    String::from("invalid span for jump offset"),
-                    self.current.span(),
-                ));
-                Span::DUMMY
-            }
-        };
-
-        let lit = Instruction::new(
-            k,
-            span,
-        );
+        let lit = Instruction::new(k, operand_span);
 
         vec![mov, lit]
     }
@@ -490,17 +609,9 @@ impl<'a> Parser<'a> {
 
         let first = match mode {
             ConditionalJumpMode::Equal => {
-                Instruction::new(
-                    InstructionKind::NotDst { dst: dst.clone() },
-                    dst.span(),
-                )
-            },
-            ConditionalJumpMode::NotEqual => {
-                Instruction::new(
-                    InstructionKind::Nop,
-                    dst.span(),
-                )
-            },
+                Instruction::new(InstructionKind::NotDst { dst: dst.clone() }, span_start)
+            }
+            ConditionalJumpMode::NotEqual => Instruction::new(InstructionKind::Nop, span_start),
         };
 
         let sub = Instruction::new(
@@ -510,7 +621,7 @@ impl<'a> Parser<'a> {
                 src: SwizzleRegSelector::new(
                     dst.clone(),
                     SwizzleSelector::new(0, dst.span()),
-                    dst.span(),
+                    span_start,
                 ),
             },
             dst.span(),
@@ -522,16 +633,15 @@ impl<'a> Parser<'a> {
             InstructionKind::Raw {
                 val: 0x0f96, // skip2
             },
-            dst.span(),
+            span_start,
         );
 
+        let operand_span = self.current.span();
         let k = match &self.current.kind() {
-            LexerToken::Label(label) => {
-                InstructionKind::LabelJump { label: hash_label(label) }
+            LexerToken::Label(label) => InstructionKind::LabelJump {
+                label: hash_label(label),
             },
-            LexerToken::Number(num) => {
-                InstructionKind::Raw { val: *num }
-            },
+            LexerToken::Number(num) => InstructionKind::Raw { val: *num },
             _ => {
                 ctx.add_diag(Diagnostic::new(
                     String::from("expected a valid jump offset"),
@@ -543,50 +653,38 @@ impl<'a> Parser<'a> {
 
         self.bump(ctx);
 
-        let span = match Span::between(span_start, self.current.span()) {
-            Ok(span) => span,
-            Err(_) => {
-                ctx.add_diag(Diagnostic::new(
-                    String::from("invalid span for jump offset"),
-                    self.current.span(),
-                ));
-                Span::DUMMY
-            }
-        };
-
-        let lit = Instruction::new(
-            k,
-            span,
-        );
+        let lit = Instruction::new(k, operand_span);
 
         let mov = Instruction::new(
             InstructionKind::Load {
                 mem: MemoryOperand::new(
-                    RegSelector::new_gpr(7, self.current.span()),
+                    RegSelector::new_gpr(7, span_start),
                     false,
                     true,
-                    self.current.span(),
+                    span_start,
                 ),
                 dst: SetRegSelector::new(
-                    RegSelector::new_gpr(7, self.current.span()),
-                    SetSelector::from_bits(0b1, self.current.span()),
-                    self.current.span(),
+                    RegSelector::new_gpr(7, span_start),
+                    SetSelector::from_bits(0b1, span_start),
+                    span_start,
                 ),
             },
-            self.current.span(),
+            span_start,
         );
 
         vec![first, sub, skip, mov, lit]
     }
 
     fn parse_nop(&mut self, ctx: &mut Context) -> Vec<Instruction> {
+        let span = self.current.span();
         self.bump(ctx);
-        vec![Instruction::new(InstructionKind::Nop, self.current.span())]
+        vec![Instruction::new(InstructionKind::Nop, span)]
     }
 
     fn parse_halt(&mut self, ctx: &mut Context) -> Vec<Instruction> {
+        let span = self.current.span();
         self.bump(ctx);
-        vec![Instruction::new(InstructionKind::Halt, self.current.span())]
+        vec![Instruction::new(InstructionKind::Halt, span)]
     }
 
     fn parse_literal_raw(&mut self, ctx: &mut Context) -> Result<Instruction, Diagnostic> {
@@ -598,7 +696,7 @@ impl<'a> Parser<'a> {
                 let val = *val;
                 self.bump(ctx);
                 val
-            },
+            }
             _ => {
                 ctx.add_diag(Diagnostic::new(
                     format!("expected raw value, got {:?}", self.current.kind()),
@@ -608,24 +706,14 @@ impl<'a> Parser<'a> {
             }
         };
 
-        let span = match Span::between(span_start, self.current.span()) {
-            Ok(span) => span,
-            Err(_) => {
-                ctx.add_diag(Diagnostic::new(
-                    String::from("invalid span for raw value"),
-                    self.current.span(),
-                ));
-                Span::DUMMY
-            }
-        };
-
         Ok(Instruction::new(
             InstructionKind::Raw { val: raw },
-            span,
+            span_start,
         ))
     }
 
     fn parse_sleep(&mut self, ctx: &mut Context) -> Vec<Instruction> {
+        let instruction_span = self.current.span();
         self.bump(ctx);
         if !self.eat(ctx, &LexerToken::Dot) {
             let ticks = match self.current.kind() {
@@ -642,7 +730,10 @@ impl<'a> Parser<'a> {
                     0u8
                 }
             };
-            return vec![Instruction::new(InstructionKind::Sleep { ticks }, self.current.span())];
+            return vec![Instruction::new(
+                InstructionKind::Sleep { ticks },
+                instruction_span,
+            )];
         }
 
         let (byte, high) = match self.current.kind() {
@@ -652,7 +743,9 @@ impl<'a> Parser<'a> {
                 "w" => (false, false),
                 _ => {
                     ctx.add_diag(Diagnostic::new(
-                        String::from("sleep from register needs a `.h`, `.l`, or `.w` to specify mode"),
+                        String::from(
+                            "sleep from register needs a `.h`, `.l`, or `.w` to specify mode",
+                        ),
                         self.current.span(),
                     ));
                     return vec![];
@@ -676,9 +769,18 @@ impl<'a> Parser<'a> {
         });
 
         match (byte, high) {
-            (true, true) => vec![Instruction::new(InstructionKind::Sleep8H { src: reg }, self.current.span())],
-            (true, false) => vec![Instruction::new(InstructionKind::Sleep8L { src: reg }, self.current.span())],
-            (false, _) => vec![Instruction::new(InstructionKind::Sleep16 { src: reg }, self.current.span())],
+            (true, true) => vec![Instruction::new(
+                InstructionKind::Sleep8H { src: reg },
+                instruction_span,
+            )],
+            (true, false) => vec![Instruction::new(
+                InstructionKind::Sleep8L { src: reg },
+                instruction_span,
+            )],
+            (false, _) => vec![Instruction::new(
+                InstructionKind::Sleep16 { src: reg },
+                instruction_span,
+            )],
         }
     }
 
@@ -709,7 +811,7 @@ impl<'a> Parser<'a> {
                     // this is not critical to fail on, it's mostly for clarity in writing
                     ctx.add_diag(Diagnostic::new(
                         String::from("lhs and rhs of move must select the same elements"),
-                        Span::between(src.span(), dst.span()).unwrap_or(self.current.span()),
+                        Span::between(dst.span(), src.span()).unwrap_or(dst.span()),
                     ));
                 }
 
@@ -735,16 +837,16 @@ impl<'a> Parser<'a> {
             }
             (LoadStoreOp::RegOp(src), LoadStoreOp::MemOp(mem)) => {
                 (InstructionKind::Store { src, mem }, src.span())
-            },
+            }
 
             // mem-to-mem moves do not exist
-            (LoadStoreOp::MemOp(_), LoadStoreOp::MemOp(_)) => {
+            (LoadStoreOp::MemOp(src), LoadStoreOp::MemOp(dst)) => {
                 ctx.add_diag(Diagnostic::new(
                     String::from("cannot move between two pointers directly"),
-                    self.current.span(),
+                    Span::between(dst.span(), src.span()).unwrap_or(dst.span()),
                 ));
                 return Err(());
-            },
+            }
         };
 
         let span = match Span::between(span_start, span) {
@@ -758,10 +860,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(vec![Instruction::new(
-            kind,
-            span,
-        )])
+        Ok(vec![Instruction::new(kind, span)])
     }
 
     fn parse_swizzle(&mut self, ctx: &mut Context) -> Result<Vec<Instruction>, ()> {
@@ -794,7 +893,11 @@ impl<'a> Parser<'a> {
         )])
     }
 
-    fn parse_wselect(&mut self, ctx: &mut Context, mode: WSelectMode) -> Result<Vec<Instruction>, ()> {
+    fn parse_wselect(
+        &mut self,
+        ctx: &mut Context,
+        mode: WSelectMode,
+    ) -> Result<Vec<Instruction>, ()> {
         let span_start = self.current.span();
         self.bump(ctx);
 
@@ -839,10 +942,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(vec![Instruction::new(
-            kind,
-            span,
-        )])
+        Ok(vec![Instruction::new(kind, span)])
     }
 
     fn parse_add(&mut self, ctx: &mut Context, mode: AddMode) -> Result<Vec<Instruction>, ()> {
@@ -891,10 +991,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(vec![Instruction::new(
-            kind,
-            span,
-        )])
+        Ok(vec![Instruction::new(kind, span)])
     }
 
     fn parse_sub(&mut self, ctx: &mut Context, mode: SubMode) -> Result<Vec<Instruction>, ()> {
@@ -906,20 +1003,20 @@ impl<'a> Parser<'a> {
             // dst = dst - rhs
             let src = rhs;
             match mode {
-                SubMode::Normal => InstructionKind::RSub { size, src, dst},
-                SubMode::Saturate => InstructionKind::SubRevSaturate { size, src, dst, },
-                SubMode::Over => InstructionKind::SubOver { size, src, dst, },
-                SubMode::ROver => InstructionKind::RSubOver { size, src, dst, },
+                SubMode::Normal => InstructionKind::RSub { size, src, dst },
+                SubMode::Saturate => InstructionKind::SubRevSaturate { size, src, dst },
+                SubMode::Over => InstructionKind::SubOver { size, src, dst },
+                SubMode::ROver => InstructionKind::RSubOver { size, src, dst },
             }
         } else if dst == rhs {
             // dst = lhs - rhs
             // dst = lhs - dst
             let src = lhs;
             match mode {
-                SubMode::Normal => InstructionKind::Sub { size, src, dst, },
-                SubMode::Saturate => InstructionKind::SubSaturate { size, src, dst, },
-                SubMode::Over => InstructionKind::SubOver { size, src, dst, },
-                SubMode::ROver => InstructionKind::RSubOver { size, src, dst, },
+                SubMode::Normal => InstructionKind::Sub { size, src, dst },
+                SubMode::Saturate => InstructionKind::SubSaturate { size, src, dst },
+                SubMode::Over => InstructionKind::SubOver { size, src, dst },
+                SubMode::ROver => InstructionKind::RSubOver { size, src, dst },
             }
         } else {
             // sub could not be encoded in only two registers, error
@@ -947,10 +1044,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(vec![Instruction::new(
-            kind,
-            span,
-        )])
+        Ok(vec![Instruction::new(kind, span)])
     }
 
     fn parse_carry(&mut self, ctx: &mut Context) -> Result<Vec<Instruction>, ()> {
@@ -983,10 +1077,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(vec![Instruction::new(
-            kind,
-            span,
-        )])
+        Ok(vec![Instruction::new(kind, span)])
     }
 
     fn parse_cmp(&mut self, ctx: &mut Context, mode: CmpMode) -> Result<Vec<Instruction>, ()> {
@@ -1045,10 +1136,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(vec![Instruction::new(
-            kind,
-            span,
-        )])
+        Ok(vec![Instruction::new(kind, span)])
     }
 
     fn parse_spec(&mut self, ctx: &mut Context, mode: SpecOpMode) -> Result<Vec<Instruction>, ()> {
@@ -1086,19 +1174,21 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(vec![
-            Instruction::new(
-                match mode {
-                    SpecOpMode::HorizontalAdd => InstructionKind::HorizontalAdd { src: rhs, dst: lhs },
-                    SpecOpMode::MultiplySaturate => InstructionKind::MultiplySaturate { src: rhs, dst: lhs },
-                    SpecOpMode::MultiplyLow => InstructionKind::MultiplyLow { src: rhs, dst: lhs },
-                    SpecOpMode::MultiplyHigh => InstructionKind::MultiplyHigh { src: rhs, dst: lhs },
-                    SpecOpMode::Divide => InstructionKind::Divide { src: rhs, dst: lhs },
-                    SpecOpMode::ReciprocalDivide => InstructionKind::ReciprocalDivide { src: rhs, dst: lhs },
-                },
-                span,
-            )
-        ])
+        Ok(vec![Instruction::new(
+            match mode {
+                SpecOpMode::HorizontalAdd => InstructionKind::HorizontalAdd { src: rhs, dst: lhs },
+                SpecOpMode::MultiplySaturate => {
+                    InstructionKind::MultiplySaturate { src: rhs, dst: lhs }
+                }
+                SpecOpMode::MultiplyLow => InstructionKind::MultiplyLow { src: rhs, dst: lhs },
+                SpecOpMode::MultiplyHigh => InstructionKind::MultiplyHigh { src: rhs, dst: lhs },
+                SpecOpMode::Divide => InstructionKind::Divide { src: rhs, dst: lhs },
+                SpecOpMode::ReciprocalDivide => {
+                    InstructionKind::ReciprocalDivide { src: rhs, dst: lhs }
+                }
+            },
+            span,
+        )])
     }
 
     fn parse_lsl(&mut self, ctx: &mut Context) -> Result<Vec<Instruction>, ()> {
@@ -1247,13 +1337,14 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(vec![Instruction::new(
-            kind,
-            span,
-        )])
+        Ok(vec![Instruction::new(kind, span)])
     }
 
-    fn parse_bit_op_unary(&mut self, ctx: &mut Context, mode: BitOpMode) -> Result<Vec<Instruction>, ()> {
+    fn parse_bit_op_unary(
+        &mut self,
+        ctx: &mut Context,
+        mode: BitOpMode,
+    ) -> Result<Vec<Instruction>, ()> {
         let span_start = self.current.span();
         self.bump(ctx);
 
@@ -1304,10 +1395,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(vec![Instruction::new(
-            kind,
-            span,
-        )])
+        Ok(vec![Instruction::new(kind, span)])
     }
 
     // =======================
@@ -1455,12 +1543,14 @@ impl<'a> Parser<'a> {
         }
 
         let amount = match self.current.kind() {
-            LexerToken::Ident(_) => ShiftAmount::Register(self.parse_reg(ctx).unwrap_or_else(|d| {
-                ctx.add_diag(d);
-                was_reg_err = true;
-                // use a dummy selector to allow recovery
-                RegSelector::new_gpr(0, Span::DUMMY)
-            })),
+            LexerToken::Ident(_) => {
+                ShiftAmount::Register(self.parse_reg(ctx).unwrap_or_else(|d| {
+                    ctx.add_diag(d);
+                    was_reg_err = true;
+                    // use a dummy selector to allow recovery
+                    RegSelector::new_gpr(0, Span::DUMMY)
+                }))
+            }
             LexerToken::Number(num) => {
                 let span = self.current.span();
                 let num = *num;
@@ -1575,17 +1665,25 @@ impl<'a> Parser<'a> {
                 // recover with the invalid selector
             }
 
+            let mut span_end = set.span();
+            let plus_span = self.current.span();
             let increment = self.eat(ctx, &LexerToken::Plus);
+            if increment {
+                span_end = plus_span;
+            }
 
+            let bracket_span = self.current.span();
             if !self.eat(ctx, &LexerToken::RightBracket) {
                 ctx.add_diag(Diagnostic::new(
                     String::from("missing `]` after memory operand"),
                     self.current.span(),
                 ));
                 // it's probably just missing, recover
+            } else {
+                span_end = bracket_span;
             }
 
-            let span = match Span::between(span_start, self.current.span()) {
+            let span = match Span::between(span_start, span_end) {
                 Ok(span) => span,
                 Err(_) => {
                     ctx.add_diag(Diagnostic::new(
@@ -1690,11 +1788,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(SetRegSelector::new(
-            reg,
-            selector,
-            span,
-        ))
+        Ok(SetRegSelector::new(reg, selector, span))
     }
 
     fn parse_swizzle_reg(&mut self, ctx: &mut Context) -> Result<SwizzleRegSelector, ()> {
@@ -1723,11 +1817,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(SwizzleRegSelector::new(
-            reg,
-            selector,
-            span,
-        ))
+        Ok(SwizzleRegSelector::new(reg, selector, span))
     }
 
     fn parse_swizzle_single_reg(&mut self, ctx: &mut Context) -> Result<SwizzleRegSelector, ()> {
@@ -1756,11 +1846,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(SwizzleRegSelector::new(
-            reg,
-            selector,
-            span,
-        ))
+        Ok(SwizzleRegSelector::new(reg, selector, span))
     }
 
     fn parse_set_selector(
@@ -1924,14 +2010,16 @@ impl<'a> Parser<'a> {
     }
 
     fn bump(&mut self, ctx: &mut Context) {
-        let current = match self.lexer.next_token() {
-            Ok(token) => token,
-            Err(err) => {
-                ctx.add_diag(err);
-                return;
+        self.current = Self::next_token(&mut self.lexer, ctx);
+    }
+
+    fn next_token(lexer: &mut Lexer<'a>, ctx: &mut Context) -> Token {
+        loop {
+            match lexer.next_token() {
+                Ok(token) => return token,
+                Err(error) => ctx.add_diag(error),
             }
-        };
-        self.current = current;
+        }
     }
 
     fn expect_label(&self) -> Result<String, Diagnostic> {

@@ -14,6 +14,7 @@ Assembler for the [Wave2](https://github.com/Meisaka/MeiVM2/) architecture.
 - [Instruction Set](#instruction-set)
 - [Install](#install)
 - [Usage](#usage)
+- [Library](#library)
 
 <a name="example"></a>
 
@@ -355,3 +356,25 @@ Options:
   -l, --log-level <LOG_LEVEL>  Log level, valid values are: OFF, ERROR, WARN, INFO, DEBUG, TRACE [default: WARN]
   -h, --help                   Print help
 ```
+
+<a name="library"></a>
+
+## Library
+
+The `waveasm` package also exposes an in-process assembler API:
+
+```rust
+fn main() -> Result<(), String> {
+    let source = ".code\nnop\n";
+    let program = waveasm::assemble(source)?;
+
+    println!("Code: {:?}", program.code);
+    println!("Memory: {:?}", program.memory);
+    Ok(())
+}
+```
+
+Use `assemble_with_diagnostics` for structured diagnostics with UTF-8 byte
+spans, or `assemble_with_filename` to include a source filename in formatted
+diagnostics. The returned source map uses zero-based source line numbers and
+Wave2 instruction addresses.
