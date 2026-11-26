@@ -129,3 +129,125 @@ fn memory_operand_spans_exclude_following_tokens() {
         assert_eq!(&source[span.low() as usize..span.high() as usize], expected);
     }
 }
+
+fn program(memory: Vec<u16>, code: Vec<u16>) -> AssembledProgram {
+    AssembledProgram {
+        memory,
+        code,
+        banks: Default::default(),
+        source_map: Default::default(),
+    }
+}
+
+#[test]
+fn binary_v1_layout() {
+    let bin = build_binary(
+        BinaryVersion::V1,
+        &program(vec![0x000f], vec![0x1234, 0x5678]),
+    )
+    .unwrap();
+    assert_eq!(bin, b"MWvm\x01\x07\x09\x00\x0f\x12\x34\x56\x78");
+
+    let bin = build_binary(BinaryVersion::V1, &program(vec![], vec![0x1234])).unwrap();
+    assert_eq!(bin, b"MWvm\x01\x07\x07\x12\x34");
+}
+
+#[test]
+fn binary_v1_rejects_oversized_memory() {
+    let err = build_binary(BinaryVersion::V1, &program(vec![0; 125], vec![])).unwrap_err();
+    assert!(matches!(err, BinaryError::TooLarge { .. }));
+    assert!(build_binary(BinaryVersion::V1, &program(vec![0; 124], vec![])).is_ok());
+}
+
+#[test]
+fn binary_v2_layout() {
+    let bin = build_binary(
+        BinaryVersion::V2,
+        &program(vec![0x000f], vec![0x1234, 0x5678]),
+    )
+    .unwrap();
+    assert_eq!(
+        bin,
+        b"MWvm\x02\x01\x00\x00\x00\x02\x00\x0f\x02\x00\x00\x00\x04\x12\x34\x56\x78"
+    );
+
+    let bin = build_binary(BinaryVersion::V2, &program(vec![0; 300], vec![])).unwrap();
+    assert_eq!(&bin[..10], b"MWvm\x02\x01\x00\x00\x02\x58");
+}
+
+#[test]
+fn binary_version_parsing() {
+    assert_eq!("v1".parse(), Ok(BinaryVersion::V1));
+    assert_eq!("2".parse(), Ok(BinaryVersion::V2));
+    assert!("v3".parse::<BinaryVersion>().is_err());
+    assert_eq!(BinaryVersion::default(), BinaryVersion::LATEST);
+}
+
+#[test]
+fn page_sections_place_code_in_banks() {
+    let program = assemble(".memory\n000f\n.page 2\n:a\nnop\njmp :a\n.code\nhalt\n").unwrap();
+
+    assert_eq!(program.memory, vec![0x000f]);
+    assert_eq!(program.code, vec![0x0000]);
+    assert_eq!(program.banks.len(), 1);
+    assert_eq!(program.banks[&0x12], vec![0x0010, 0xffd6, 0x0100]);
+}
+
+#[test]
+fn jumps_across_pages_go_through_trampolines() {
+    let program =
+        assemble(".code\njmp :far\n:near\nhalt\n.page 1\n:far\njmp :near\njmp :far\n").unwrap();
+
+    // the jump from private memory targets a trampoline placed after the private code
+    assert_eq!(&program.code[..4], &[0xffd6, 0x0043, 0x0000, 0xefd7]);
+    assert_eq!(program.code.len(), 3 + 17);
+    // which writes the bank id to CBK and finally jumps to the offset within the bank
+    assert_eq!(program.code[9], 0x0311);
+    assert_eq!(program.code[11], 0x0011);
+    assert_eq!(&program.code[18..], &[0xffd6, 0x0100]);
+    // jumps within a page and back to private memory are direct
+    assert_eq!(program.banks[&0x11], vec![0xffd6, 0x0042, 0xffd6, 0x0100]);
+}
+
+#[test]
+fn trampolines_are_shared_per_target_label() {
+    let program = assemble(".code\njmp :far\njmp :far\n.page 1\n:far\nhalt\n").unwrap();
+
+    assert_eq!(program.code.len(), 4 + 17);
+    assert_eq!(program.code[1], program.code[3]);
+}
+
+#[test]
+fn label_literals_cannot_cross_pages() {
+    let diagnostics =
+        assemble_with_diagnostics(".page 1\n:far\nhalt\n.code\nset r0, :far\n").unwrap_err();
+
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].message.contains("different page"));
+}
+
+#[test]
+fn rejects_out_of_range_page_and_overlong_private_code() {
+    assert!(assemble_with_diagnostics(".page 256\nnop\n").is_err());
+
+    let nops = "nop\n".repeat(0xc1);
+    assert!(assemble_with_diagnostics(&format!(".code\n{nops}.page 0\nnop\n")).is_err());
+    assert!(assemble_with_diagnostics(&format!(".code\n{nops}")).is_ok());
+}
+
+#[test]
+fn binary_banks() {
+    let mut program = program(vec![], vec![0x1234]);
+    program.banks.insert(0x12, vec![0xabcd]);
+
+    assert_eq!(
+        build_binary(BinaryVersion::V2, &program).unwrap(),
+        b"MWvm\x02\x02\x00\x00\x00\x02\x12\x34\x03\x00\x00\x00\x04\x00\x12\xab\xcd"
+    );
+    assert_eq!(
+        build_binary(BinaryVersion::V1, &program),
+        Err(BinaryError::BanksUnsupported {
+            version: BinaryVersion::V1
+        })
+    );
+}

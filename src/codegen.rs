@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{
     diag::Diagnostic,
@@ -6,87 +6,213 @@ use crate::{
     lexer::Span,
 };
 
-pub fn gen_with_source_map(
-    insts: &[Instruction],
-) -> Result<(Vec<u16>, Vec<(u32, u16)>), Vec<Diagnostic>> {
-    // insts.iter().flat_map(|i| gen_inst(*i)).collect()
-    let mut code = Vec::new();
-    let mut gis: Vec<(u16, GI)> = Vec::new();
-    let mut addr = 0x40;
+/// Words available to private code (and trampolines) between 0x0040 and 0x00ff.
+const PRIVATE_START: u16 = 0x0040;
+const PRIVATE_END: u16 = 0x0100;
+/// Start of the banked memory aperture, which every page's code is placed at.
+const PAGE_START: u16 = 0x0100;
+const PAGE_WORDS: usize = 0x200;
+/// The bank id selected by page `n` is `FIRST_BANK_ID + n`.
+pub const FIRST_BANK_ID: u16 = 0x10;
+/// Address of the CBK register in the VM control area.
+const CBK_ADDRESS: u16 = 0x0311;
+
+/// Registers clobbered (and restored) by bank switching trampolines: `r6` holds the address
+/// of CBK while `r5` holds the bank id to write.
+const TRAMPOLINE_PTR: u8 = 0xe;
+const TRAMPOLINE_VAL: u8 = 0xd;
+const TRAMPOLINE_LEN: usize = 17;
+
+/// `None` is the private memory region, `Some(n)` is banked page `n`.
+type Page = Option<u8>;
+
+pub struct Generated {
+    pub code: Vec<u16>,
+    pub banks: BTreeMap<u16, Vec<u16>>,
+    pub source_map: Vec<(u32, u16)>,
+}
+
+pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagnostic>> {
+    let mut pages: BTreeMap<Page, Vec<GI>> = BTreeMap::new();
+    let mut page_spans: HashMap<Page, Span> = HashMap::new();
+    let mut current: Page = None;
     let mut source_map = Vec::new();
     let mut diagnostics = Vec::new();
 
-    let mut labels: HashMap<u64, u16> = HashMap::new();
+    let mut labels: HashMap<u64, (Page, u16)> = HashMap::new();
 
     for inst in insts.iter() {
         let span = inst.span();
-        source_map.push((span.low(), addr));
-        let inst_code = gen_inst(inst.clone());
+        if let InstructionKind::Section { page } = *inst.kind() {
+            current = page;
+            page_spans.entry(page).or_insert(span);
+            continue;
+        }
 
-        // Collect all the labels
-        for inst in inst_code.iter() {
-            gis.push((addr, inst.clone()));
-            match inst {
-                GI::LabelDefinition(label) => {
-                    if labels.contains_key(label) {
-                        diagnostics
-                            .push(Diagnostic::new(format!("Duplicate label: {}", label), span));
-                    } else {
-                        labels.insert(*label, addr);
+        let words = pages.entry(current).or_default();
+        let base = match current {
+            None => PRIVATE_START,
+            Some(_) => PAGE_START,
+        };
+        source_map.push((span.low(), base.wrapping_add(words.len() as u16)));
+
+        for gi in gen_inst(inst.clone()) {
+            if let GI::LabelDefinition(label) = gi {
+                if labels.contains_key(&label) {
+                    diagnostics.push(Diagnostic::new(format!("Duplicate label: {}", label), span));
+                } else {
+                    labels.insert(label, (current, base.wrapping_add(words.len() as u16)));
+                }
+            } else {
+                words.push(gi);
+            }
+        }
+    }
+
+    let uses_pages = pages.keys().any(Option::is_some);
+    let private_len = pages.get(&None).map_or(0, Vec::len);
+    if uses_pages && PRIVATE_START as usize + private_len > PRIVATE_END as usize {
+        diagnostics.push(Diagnostic::new(
+            String::from("private code does not fit below the banked memory aperture (0x0100)"),
+            page_spans.get(&None).copied().unwrap_or(Span::DUMMY),
+        ));
+    }
+    for (page, words) in &pages {
+        if page.is_some() && words.len() > PAGE_WORDS {
+            diagnostics.push(Diagnostic::new(
+                format!(
+                    "page code is {} words, but a page holds {PAGE_WORDS}",
+                    words.len()
+                ),
+                page_spans.get(page).copied().unwrap_or(Span::DUMMY),
+            ));
+        }
+    }
+
+    // Jumps into a different banked page go through a trampoline in private memory
+    let trampoline_base = PRIVATE_START.wrapping_add(private_len as u16);
+    let mut trampolines: Vec<(u64, u8, u16)> = Vec::new();
+    let mut trampoline_index: HashMap<u64, usize> = HashMap::new();
+
+    let mut resolved: BTreeMap<Page, Vec<u16>> = BTreeMap::new();
+    for (page, words) in &pages {
+        let out = resolved.entry(*page).or_default();
+        for gi in words {
+            match gi {
+                GI::Instruction(inst) => out.push(*inst),
+                GI::JumpToLabel(label, span) => match labels.get(label) {
+                    Some(&(target_page, addr)) => match target_page {
+                        Some(target) if target_page != *page => {
+                            let index = *trampoline_index.entry(*label).or_insert_with(|| {
+                                trampolines.push((*label, target, addr));
+                                trampolines.len() - 1
+                            });
+                            let tramp_end = trampoline_base as usize + (index + 1) * TRAMPOLINE_LEN;
+                            if tramp_end > PRIVATE_END as usize {
+                                diagnostics.push(Diagnostic::new(
+                                    String::from(
+                                        "no room left in private memory for the page jump trampoline",
+                                    ),
+                                    *span,
+                                ));
+                            }
+                            out.push(trampoline_base.wrapping_add((index * TRAMPOLINE_LEN) as u16));
+                        }
+                        _ => out.push(addr),
+                    },
+                    None => {
+                        diagnostics.push(Diagnostic::new(
+                            format!("Undefined label: {}", label),
+                            *span,
+                        ));
+                        out.push(0);
                     }
-                }
-                GI::JumpToLabel(_, _) => {
-                    addr += 1;
-                }
-                GI::LabelLiteral(_, _) => {
-                    addr += 1;
-                }
-                _ => {
-                    addr += 1;
-                }
+                },
+                GI::LabelLiteral(label, span) => match labels.get(label) {
+                    Some(&(target_page, addr)) => {
+                        if target_page.is_some() && target_page != *page {
+                            diagnostics.push(Diagnostic::new(
+                                String::from(
+                                    "label lives in a different page, its address can only be used as a jump target",
+                                ),
+                                *span,
+                            ));
+                        }
+                        out.push(addr);
+                    }
+                    None => {
+                        diagnostics.push(Diagnostic::new(
+                            format!("Undefined label: {}", label),
+                            *span,
+                        ));
+                        out.push(0);
+                    }
+                },
+                GI::LabelDefinition(_) => {}
             }
         }
-
-        // code.append(&mut inst_code);
-        // addr += inst_code.len() as u16;
     }
 
-    for (_addr, inst) in gis.iter() {
-        match inst {
-            GI::JumpToLabel(label, span) => {
-                if let Some(addr) = labels.get(label) {
-                    code.push(*addr);
-                } else {
-                    diagnostics.push(Diagnostic::new(
-                        format!("Undefined label: {}", label),
-                        *span,
-                    ));
-                    code.push(0);
-                }
-            }
-            GI::LabelLiteral(label, span) => {
-                if let Some(addr) = labels.get(label) {
-                    code.push(*addr);
-                } else {
-                    diagnostics.push(Diagnostic::new(
-                        format!("Undefined label: {}", label),
-                        *span,
-                    ));
-                    code.push(0);
-                }
-            }
-            GI::Instruction(inst) => {
-                code.push(*inst);
-            }
-            _ => {}
-        }
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
     }
 
-    if diagnostics.is_empty() {
-        Ok((code, source_map))
-    } else {
-        Err(diagnostics)
+    let mut code = resolved.remove(&None).unwrap_or_default();
+    for (index, (_, page, target)) in trampolines.iter().enumerate() {
+        let base = trampoline_base + (index * TRAMPOLINE_LEN) as u16;
+        code.extend(trampoline(base, FIRST_BANK_ID + u16::from(*page), *target));
     }
+    let banks = resolved
+        .into_iter()
+        .filter_map(|(page, words)| Some((FIRST_BANK_ID + u16::from(page?), words)))
+        .filter(|(_, words)| !words.is_empty())
+        .collect();
+
+    Ok(Generated {
+        code,
+        banks,
+        source_map,
+    })
+}
+
+/// Builds the code that switches to `bank` and jumps to `target` without disturbing any
+/// registers. The two scratch registers are saved into words of the trampoline itself (the
+/// private memory it lives in is writable) and restored before the final jump, which needs
+/// no register since it loads the program counter from an inline literal.
+fn trampoline(base: u16, bank: u16, target: u16) -> [u16; TRAMPOLINE_LEN] {
+    let ptr = TRAMPOLINE_PTR;
+    let val = TRAMPOLINE_VAL;
+    let ri = 0xf;
+    let load_inline = |reg| op_from_parts(reg, ri, 0xd, opcode::LOAD);
+    let store_inline = |reg| op_from_parts(reg, ri, 0xd, opcode::STORE);
+    let store_via = |value, pointer| op_from_parts(value, pointer, 0xc, opcode::STORE);
+
+    let save_ptr = base + 1;
+    let save_val = base + 11;
+    [
+        // save the pointer register into the word following this instruction
+        store_inline(ptr),
+        0,
+        // save the value register into the literal of its own restore below
+        load_inline(ptr),
+        save_val,
+        store_via(val, ptr),
+        // write the bank id to CBK
+        load_inline(ptr),
+        CBK_ADDRESS,
+        load_inline(val),
+        bank,
+        store_via(val, ptr),
+        // restore the value register, then the pointer register
+        load_inline(val),
+        0,
+        load_inline(ptr),
+        save_ptr,
+        op_from_parts(ptr, ptr, 0xc, opcode::LOAD),
+        // jump to the target offset in the new bank
+        load_inline(ri),
+        target,
+    ]
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +227,7 @@ fn gen_inst(inst: Instruction) -> Vec<GI> {
     use InstructionKind::*;
     let span = inst.span();
     match *inst.kind() {
+        Section { .. } => vec![],
         LabelDefinition { label } => {
             vec![GI::LabelDefinition(label)]
         }

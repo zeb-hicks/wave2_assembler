@@ -1,0 +1,58 @@
+; Test program for banked pages and jumps between them.
+;
+; The ship colour is changed once per step while execution hops
+;   private -> page 1 -> page 2 -> page 1 (again) -> private -> ...
+; r5 and r6 are the registers used by the bank switching trampolines, so they hold
+; canary values. If a jump ever modifies them the ship turns white and the program halts.
+
+.code
+set r5, $1234         ; canary
+set r6, $5678         ; canary
+set r4, $39c          ; ship colour address
+
+:start
+; check that the canaries survived the previous round trip
+set r0, $1234
+eq.w r0, r0, r5       ; r0.x = 0xffff if r5.x == 0x1234
+jeq r0, :fail         ; jump if the test failed (r0.x == 0)
+set r0, $5678
+eq.w r0, r0, r6
+jeq r0, :fail
+
+set r1, $0f00         ; step 1: red, in private memory
+mov [r4.x], r1.x
+set r2, $04ff
+slp.w r2
+jmp :page1_a          ; private -> page 1
+
+:fail
+set r1, $0fff         ; white
+mov [r4.x], r1.x
+halt
+
+.page 1
+:page1_a
+set r1, $00f0         ; step 2: green, in page 1
+mov [r4.x], r1.x
+set r2, $04ff
+slp.w r2
+jmp :page2            ; page 1 -> page 2
+
+.page 2
+:page2
+set r1, $000f         ; step 3: blue, in page 2
+mov [r4.x], r1.x
+set r2, $04ff
+slp.w r2
+set r0, $ffff
+jne r0, :page1_b      ; conditional page 2 -> page 1
+halt                  ; unreachable
+
+; a second section of page 1 continues after the first
+.page 1
+:page1_b
+set r1, $0ff0         ; step 4: yellow, in page 1 again
+mov [r4.x], r1.x
+set r2, $04ff
+slp.w r2
+jmp :start            ; page 1 -> private

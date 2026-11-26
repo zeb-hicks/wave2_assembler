@@ -16,12 +16,15 @@ use crate::{
 pub enum ParserSection {
     Memory,
     Code,
+    Page,
 }
 
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
     current: Token,
     section: ParserSection,
+    /// Section markers waiting to be emitted ahead of the next parsed instructions.
+    pending: Vec<Instruction>,
 }
 
 pub fn hash_label(label: &str) -> u64 {
@@ -39,6 +42,7 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             section,
+            pending: Vec::new(),
         }
     }
 
@@ -48,11 +52,46 @@ impl<'a> Parser<'a> {
         match section_label.to_ascii_lowercase().as_str() {
             "code" => {
                 self.section = ParserSection::Code;
+                self.pending.push(Instruction::new(
+                    InstructionKind::Section { page: None },
+                    section_span,
+                ));
                 self.bump(ctx);
             }
             "memory" => {
                 self.section = ParserSection::Memory;
                 self.bump(ctx);
+            }
+            "page" => {
+                self.bump(ctx);
+                let operand_span = self.current.span();
+                let page = match self.current.kind() {
+                    LexerToken::Number(n) => match u8::try_from(*n) {
+                        Ok(page) => Some(page),
+                        Err(_) => {
+                            ctx.add_diag(Diagnostic::new(
+                                format!("page index `{n}` is out of range, expected 0..=255"),
+                                operand_span,
+                            ));
+                            None
+                        }
+                    },
+                    _ => {
+                        ctx.add_diag(Diagnostic::new(
+                            String::from("expected a page index after `.page`"),
+                            operand_span,
+                        ));
+                        None
+                    }
+                };
+                if let Some(page) = page {
+                    self.section = ParserSection::Page;
+                    self.pending.push(Instruction::new(
+                        InstructionKind::Section { page: Some(page) },
+                        section_span,
+                    ));
+                    self.bump(ctx);
+                }
             }
             _ => {
                 ctx.add_diag(Diagnostic::new(
@@ -66,6 +105,13 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_inst(&mut self, ctx: &mut Context) -> Result<Vec<Instruction>, Diagnostic> {
+        let result = self.parse_inst_inner(ctx);
+        let mut parsed = std::mem::take(&mut self.pending);
+        parsed.extend(result?);
+        Ok(parsed)
+    }
+
+    fn parse_inst_inner(&mut self, ctx: &mut Context) -> Result<Vec<Instruction>, Diagnostic> {
         let diagnostic_count = ctx.diagnostic_count();
         // eat all newlines before an instruction to ignore empty lines
         // whitespace is ignored entirely, so it does not need to be considered

@@ -5,6 +5,7 @@ use clap::Parser as _;
 use clap_stdin::FileOrStdin;
 use eyre::Context as _;
 use log::*;
+use waveasm::{build_binary, BinaryVersion};
 
 use std::fs;
 use std::io::{Read, Write};
@@ -22,6 +23,9 @@ struct Cli {
     /// Output as Wave2 binary format
     #[arg(short, long, default_value_t = false)]
     binary: bool,
+    /// Binary format version to produce, valid values are: v1, v2
+    #[arg(long, default_value_t = BinaryVersion::LATEST, requires = "binary")]
+    binary_version: BinaryVersion,
     /// Output file path, only logs to stdout if not set
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -47,21 +51,6 @@ fn main() -> eyre::Result<()> {
     let mut src_str: String = String::new();
     reader.read_to_string(&mut src_str)?;
 
-    let mut mem_lines = Vec::new();
-    let mut in_code = true;
-
-    for line in src_str.lines() {
-        if line.trim().starts_with(".memory") {
-            in_code = false;
-        } else if line.trim().starts_with(".code") {
-            in_code = true;
-        } else {
-            if !in_code {
-                mem_lines.push(line.to_string());
-            }
-        }
-    }
-
     let program = match waveasm::assemble_with_filename(&src_str, &filename) {
         Ok(program) => program,
         Err(diagnostics) => {
@@ -72,33 +61,38 @@ fn main() -> eyre::Result<()> {
             return Ok(());
         }
     };
-    let code = program.code;
-    let mem = program.memory;
-    let code_printer = CodePrinter(code.as_slice());
-    let mem_printer = CodePrinter(mem.as_slice());
+    let code_printer = CodePrinter(program.code.as_slice());
+    let mem_printer = CodePrinter(program.memory.as_slice());
     info!("{:x}", code_printer);
     if let Some(output) = cli.output {
         if cli.binary {
-            let buffer = build_buffer(mem_lines, code, mem)?;
+            let buffer = build_binary(cli.binary_version, &program)?;
             fs::write(&output, buffer).context("failed to write output file")?;
             info!("Wrote compiled binary to \"{}\"", output.display());
         } else {
             fs::write(
                 &output,
-                format!("[memory]\n{:x}\n[code]\n{:x}", mem_printer, code_printer),
+                format!(
+                    "[memory]\n{:x}\n[code]\n{:x}{}",
+                    mem_printer,
+                    code_printer,
+                    format_banks(&program)
+                ),
             )
             .context("failed to write output file")?;
             info!("Wrote compiled hex to \"{}\"", output.display())
         }
     } else if cli.binary {
-        let buffer = build_buffer(mem_lines, code, mem)?;
+        let buffer = build_binary(cli.binary_version, &program)?;
         let arr = buffer.as_slice();
         std::io::stdout().write_all(arr)?;
         println!();
-    } else if !mem.is_empty() {
+    } else if !program.memory.is_empty() {
         println!("[memory]\n{:x}", mem_printer);
-        println!("[code]\n{:x}", code_printer);
-    } else if !code.is_empty() {
+        println!("[code]\n{:x}{}", code_printer, format_banks(&program));
+    } else if !program.banks.is_empty() {
+        println!("[code]\n{:x}{}", code_printer, format_banks(&program));
+    } else if !program.code.is_empty() {
         println!("{:x}", code_printer);
     } else {
         println!("");
@@ -107,50 +101,10 @@ fn main() -> eyre::Result<()> {
     Ok(())
 }
 
-fn build_buffer(
-    mem_lines: Vec<String>,
-    code: Vec<u16>,
-    mem: Vec<u16>,
-) -> Result<Vec<u8>, eyre::Error> {
-    let buffer: Vec<u8>;
-
-    if mem_lines.len() > 0 {
-        let mut header = b"MWvm\x01\0\0".to_vec();
-        let memlen = 2 * mem.len() as u8;
-        header[5] = header.len() as u8;
-        header[6] = memlen + header[5];
-
-        let code = code
-            .iter()
-            .flat_map(|&x| x.to_be_bytes())
-            .collect::<Vec<u8>>();
-
-        let mem = mem
-            .iter()
-            .flat_map(|&x| x.to_be_bytes())
-            .collect::<Vec<u8>>();
-
-        buffer = header
-            .into_iter()
-            .chain(mem)
-            .chain(code)
-            .collect::<Vec<u8>>();
-
-        // fs::write(output, buffer).context("failed to write output file")?;
-    } else {
-        let mut header = b"MWvm\x01\0\0".to_vec();
-        header[5] = header.len() as u8;
-        header[6] = header.len() as u8;
-
-        let code = code
-            .iter()
-            .flat_map(|&x| x.to_be_bytes())
-            .collect::<Vec<u8>>();
-
-        buffer = header.into_iter().chain(code).collect::<Vec<u8>>();
-
-        // fs::write(output, buffer).context("failed to write output file")?;
-    };
-
-    Ok(buffer)
+fn format_banks(program: &waveasm::AssembledProgram) -> String {
+    program
+        .banks
+        .iter()
+        .map(|(bank, words)| format!("\n[bank 0x{bank:04x}]\n{:x}", CodePrinter(words)))
+        .collect()
 }

@@ -1,3 +1,4 @@
+pub mod binary;
 mod codegen;
 mod diag;
 mod instruction;
@@ -9,12 +10,16 @@ mod source;
 #[cfg(test)]
 mod tests;
 
+pub use binary::{build_binary, BinaryError, BinaryVersion};
+
 use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssembledProgram {
     pub memory: Vec<u16>,
     pub code: Vec<u16>,
+    /// Code for each banked page, keyed by the bank id written to CBK to select it.
+    pub banks: BTreeMap<u16, Vec<u16>>,
     pub source_map: BTreeMap<usize, u16>,
 }
 
@@ -72,19 +77,18 @@ pub fn assemble_with_filename(
         ));
     }
 
-    let (code, source_spans) =
-        codegen::gen_with_source_map(&instructions).map_err(|diagnostics| {
-            diagnostics
-                .into_iter()
-                .map(|diagnostic| AssemblyDiagnostic {
-                    message: diagnostic.message().to_owned(),
-                    formatted_message: context.format_diagnostic(&diagnostic),
-                    span: diagnostic.span().low() as usize..diagnostic.span().high() as usize,
-                })
-                .collect::<Vec<_>>()
-        })?;
+    let generated = codegen::gen_with_source_map(&instructions).map_err(|diagnostics| {
+        diagnostics
+            .into_iter()
+            .map(|diagnostic| AssemblyDiagnostic {
+                message: diagnostic.message().to_owned(),
+                formatted_message: context.format_diagnostic(&diagnostic),
+                span: diagnostic.span().low() as usize..diagnostic.span().high() as usize,
+            })
+            .collect::<Vec<_>>()
+    })?;
     let mut source_map = BTreeMap::new();
-    for (offset, address) in source_spans {
+    for (offset, address) in generated.source_map {
         let line = source.as_bytes()[..offset as usize]
             .iter()
             .filter(|&&byte| byte == b'\n')
@@ -94,7 +98,8 @@ pub fn assemble_with_filename(
 
     Ok(AssembledProgram {
         memory: parse_memory_section(source),
-        code,
+        code: generated.code,
+        banks: generated.banks,
         source_map,
     })
 }
@@ -120,7 +125,7 @@ fn parse_memory_section(source: &str) -> Vec<u16> {
         let line = line.trim();
         if line.starts_with(".memory") {
             in_memory = true;
-        } else if line.starts_with(".code") {
+        } else if line.starts_with(".code") || line.starts_with(".page") {
             in_memory = false;
         } else if in_memory {
             memory_lines.push(line);

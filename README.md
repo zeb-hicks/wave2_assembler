@@ -12,6 +12,7 @@ Assembler for the [Wave2](https://github.com/Meisaka/MeiVM2/) architecture.
 
 - [Example](#example)
 - [Instruction Set](#instruction-set)
+- [Banked Pages](#banked-pages)
 - [Install](#install)
 - [Usage](#usage)
 - [Library](#library)
@@ -331,6 +332,32 @@ jmp :loop
     </tr>
 </table>
 
+<a name="banked-pages"></a>
+
+## Banked Pages
+
+Private memory (`0x0040`..`0x00ff`) only holds 192 words. Larger programs can place code in banked pages, which are mapped at `0x0100`..`0x02ff` by writing a bank id to the `CBK` register at `0x0311`.
+
+```w2s
+.code
+set r5, $1234       ; registers are preserved across page jumps
+jmp :work           ; jumps into page 2 via a generated trampoline
+
+:done
+halt
+
+.page 2             ; bank id 0x12 (0x10 + page index), code starts at 0x0100
+:work
+set r0, $beef
+jmp :done           ; private code is always visible, so this is a plain jump
+```
+
+- `.page N` selects page `N` (0..=255, bank id `0x10 + N`) for the code that follows, `.code` returns to private memory. Repeating a `.page N` continues where that page left off. A page holds up to 512 words.
+- `jmp`, `jeq` and `jne` to a label in a *different* banked page are rewritten to jump to a 17 word trampoline appended after the private code (one per target label). It saves `r5` and `r6` into its own words, writes the bank id to `CBK`, restores both registers, and jumps to the label. No registers are modified, but the trampolines live in (and modify) private memory, so private code plus trampolines must fit below `0x0100` when pages are used.
+- Jumps within a page, or from a page to private memory, are direct.
+- A label in a banked page cannot be used as a `set` literal from another page, since the raw address is only valid while that bank is selected.
+- Binary output with pages requires `--binary-version v2`; see [Binary formats](#binary-formats).
+
 <a name="install"></a>
 
 ## Install
@@ -352,10 +379,22 @@ Arguments:
 
 Options:
   -b, --binary                 Output as Wave2 binary format
+      --binary-version <VER>   Binary format version to produce (requires --binary), valid values are: v1, v2 [default: v2]
   -o, --output <OUTPUT>        Output file path, only logs to stdout if not set
   -l, --log-level <LOG_LEVEL>  Log level, valid values are: OFF, ERROR, WARN, INFO, DEBUG, TRACE [default: WARN]
   -h, --help                   Print help
 ```
+
+<a name="binary-formats"></a>
+
+### Binary formats
+
+All binaries start with the magic `MWvm` followed by a version byte. Words are big-endian.
+
+- **v1**: `MWvm 01 <memory offset: u8> <code offset: u8>`, then the memory words and code words. Limited to 255 bytes of header + memory.
+- **v2**: `MWvm 02`, then a sequence of blocks, each `<type: u8> <length: u32> <data>`. Block types: `01` memory words (omitted if empty), `02` code words, `03` a banked page (bank id as a u16, then the page's code words; one block per page).
+
+The same formats are available from the library via `waveasm::build_binary(waveasm::BinaryVersion::V2, &program)`.
 
 <a name="library"></a>
 
