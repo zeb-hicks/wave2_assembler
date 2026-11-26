@@ -9,10 +9,10 @@ use crate::{
 /// Words available to private code (and trampolines) between 0x0040 and 0x00ff.
 const PRIVATE_START: u16 = 0x0040;
 const PRIVATE_END: u16 = 0x0100;
-/// Start of the banked memory aperture, which every page's code is placed at.
-const PAGE_START: u16 = 0x0100;
-const PAGE_WORDS: usize = 0x200;
-/// The bank id selected by page `n` is `FIRST_BANK_ID + n`.
+/// Start of the banked memory aperture, which every bank's code is placed at.
+const BANK_START: u16 = 0x0100;
+const BANK_WORDS: usize = 0x200;
+/// The bank id selected by bank `n` is `FIRST_BANK_ID + n`.
 pub const FIRST_BANK_ID: u16 = 0x10;
 /// Address of the CBK register in the VM control area.
 const CBK_ADDRESS: u16 = 0x0311;
@@ -23,8 +23,8 @@ const TRAMPOLINE_PTR: u8 = 0xe;
 const TRAMPOLINE_VAL: u8 = 0xd;
 const TRAMPOLINE_LEN: usize = 17;
 
-/// `None` is the private memory region, `Some(n)` is banked page `n`.
-type Page = Option<u8>;
+/// `None` is the private memory region, `Some(n)` is bank `n`.
+type Bank = Option<u8>;
 
 pub struct Generated {
     pub code: Vec<u16>,
@@ -33,26 +33,26 @@ pub struct Generated {
 }
 
 pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagnostic>> {
-    let mut pages: BTreeMap<Page, Vec<GI>> = BTreeMap::new();
-    let mut page_spans: HashMap<Page, Span> = HashMap::new();
-    let mut current: Page = None;
+    let mut banks: BTreeMap<Bank, Vec<GI>> = BTreeMap::new();
+    let mut bank_spans: HashMap<Bank, Span> = HashMap::new();
+    let mut current: Bank = None;
     let mut source_map = Vec::new();
     let mut diagnostics = Vec::new();
 
-    let mut labels: HashMap<u64, (Page, u16)> = HashMap::new();
+    let mut labels: HashMap<u64, (Bank, u16)> = HashMap::new();
 
     for inst in insts.iter() {
         let span = inst.span();
-        if let InstructionKind::Section { page } = *inst.kind() {
-            current = page;
-            page_spans.entry(page).or_insert(span);
+        if let InstructionKind::Section { bank } = *inst.kind() {
+            current = bank;
+            bank_spans.entry(bank).or_insert(span);
             continue;
         }
 
-        let words = pages.entry(current).or_default();
+        let words = banks.entry(current).or_default();
         let base = match current {
             None => PRIVATE_START,
-            Some(_) => PAGE_START,
+            Some(_) => BANK_START,
         };
         source_map.push((span.low(), base.wrapping_add(words.len() as u16)));
 
@@ -69,40 +69,40 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
         }
     }
 
-    let uses_pages = pages.keys().any(Option::is_some);
-    let private_len = pages.get(&None).map_or(0, Vec::len);
-    if uses_pages && PRIVATE_START as usize + private_len > PRIVATE_END as usize {
+    let uses_banks = banks.keys().any(Option::is_some);
+    let private_len = banks.get(&None).map_or(0, Vec::len);
+    if uses_banks && PRIVATE_START as usize + private_len > PRIVATE_END as usize {
         diagnostics.push(Diagnostic::new(
             String::from("private code does not fit below the banked memory aperture (0x0100)"),
-            page_spans.get(&None).copied().unwrap_or(Span::DUMMY),
+            bank_spans.get(&None).copied().unwrap_or(Span::DUMMY),
         ));
     }
-    for (page, words) in &pages {
-        if page.is_some() && words.len() > PAGE_WORDS {
+    for (bank, words) in &banks {
+        if bank.is_some() && words.len() > BANK_WORDS {
             diagnostics.push(Diagnostic::new(
                 format!(
-                    "page code is {} words, but a page holds {PAGE_WORDS}",
+                    "bank code is {} words, but a bank holds {BANK_WORDS}",
                     words.len()
                 ),
-                page_spans.get(page).copied().unwrap_or(Span::DUMMY),
+                bank_spans.get(bank).copied().unwrap_or(Span::DUMMY),
             ));
         }
     }
 
-    // Jumps into a different banked page go through a trampoline in private memory
+    // Jumps into a different bank go through a trampoline in private memory
     let trampoline_base = PRIVATE_START.wrapping_add(private_len as u16);
     let mut trampolines: Vec<(u64, u8, u16)> = Vec::new();
     let mut trampoline_index: HashMap<u64, usize> = HashMap::new();
 
-    let mut resolved: BTreeMap<Page, Vec<u16>> = BTreeMap::new();
-    for (page, words) in &pages {
-        let out = resolved.entry(*page).or_default();
+    let mut resolved: BTreeMap<Bank, Vec<u16>> = BTreeMap::new();
+    for (bank, words) in &banks {
+        let out = resolved.entry(*bank).or_default();
         for gi in words {
             match gi {
                 GI::Instruction(inst) => out.push(*inst),
                 GI::JumpToLabel(label, span) => match labels.get(label) {
-                    Some(&(target_page, addr)) => match target_page {
-                        Some(target) if target_page != *page => {
+                    Some(&(target_bank, addr)) => match target_bank {
+                        Some(target) if target_bank != *bank => {
                             let index = *trampoline_index.entry(*label).or_insert_with(|| {
                                 trampolines.push((*label, target, addr));
                                 trampolines.len() - 1
@@ -111,7 +111,7 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
                             if tramp_end > PRIVATE_END as usize {
                                 diagnostics.push(Diagnostic::new(
                                     String::from(
-                                        "no room left in private memory for the page jump trampoline",
+                                        "no room left in private memory for the bank jump trampoline",
                                     ),
                                     *span,
                                 ));
@@ -129,11 +129,11 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
                     }
                 },
                 GI::LabelLiteral(label, span) => match labels.get(label) {
-                    Some(&(target_page, addr)) => {
-                        if target_page.is_some() && target_page != *page {
+                    Some(&(target_bank, addr)) => {
+                        if target_bank.is_some() && target_bank != *bank {
                             diagnostics.push(Diagnostic::new(
                                 String::from(
-                                    "label lives in a different page, its address can only be used as a jump target",
+                                    "label lives in a different bank, its address can only be used as a jump target",
                                 ),
                                 *span,
                             ));
@@ -158,13 +158,13 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
     }
 
     let mut code = resolved.remove(&None).unwrap_or_default();
-    for (index, (_, page, target)) in trampolines.iter().enumerate() {
+    for (index, (_, bank, target)) in trampolines.iter().enumerate() {
         let base = trampoline_base + (index * TRAMPOLINE_LEN) as u16;
-        code.extend(trampoline(base, FIRST_BANK_ID + u16::from(*page), *target));
+        code.extend(trampoline(base, FIRST_BANK_ID + u16::from(*bank), *target));
     }
     let banks = resolved
         .into_iter()
-        .filter_map(|(page, words)| Some((FIRST_BANK_ID + u16::from(page?), words)))
+        .filter_map(|(bank, words)| Some((FIRST_BANK_ID + u16::from(bank?), words)))
         .filter(|(_, words)| !words.is_empty())
         .collect();
 

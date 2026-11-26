@@ -1,7 +1,7 @@
-; Test program for banked pages and jumps between them.
+; Test program for banks and jumps between them.
 ;
 ; The ship colour is changed once per step while execution hops
-;   private -> page 1 -> page 2 -> page 1 (again) -> private -> ...
+;   private -> bank 1 -> bank 2 -> bank 1 (again) -> private -> ...
 ; r5 and r6 are the registers used by the bank switching trampolines, so they hold
 ; canary values. If a jump ever modifies them the ship turns white and the program halts.
 
@@ -23,36 +23,36 @@ set r1, $0f00         ; step 1: red, in private memory
 mov [r4.x], r1.x
 set r2, $04ff
 slp.w r2
-jmp :page1_a          ; private -> page 1
+jmp :bank1_a          ; private -> bank 1
 
 :fail
 set r1, $0fff         ; white
 mov [r4.x], r1.x
 halt
 
-.page 1
-:page1_a
-set r1, $00f0         ; step 2: green, in page 1
+.bank 1
+:bank1_a
+set r1, $00f0         ; step 2: green, in bank 1
 mov [r4.x], r1.x
 set r2, $04ff
 slp.w r2
-jmp :page2            ; page 1 -> page 2
+jmp :bank2            ; bank 1 -> bank 2
 
-.page 2
-:page2
-set r1, $000f         ; step 3: blue, in page 2
+.bank 2
+:bank2
+set r1, $000f         ; step 3: blue, in bank 2
 mov [r4.x], r1.x
 set r2, $04ff
 slp.w r2
 set r0, $ffff
-jne r0, :page1_b      ; conditional page 2 -> page 1
+jne r0, :bank1_b      ; conditional bank 2 -> bank 1
 halt                  ; unreachable
 
-; a second section of page 1 continues after the first
-.page 1
-:page1_b
-set r1, $0ff0         ; step 4: yellow, in page 1 again
+; a second section of bank 1 continues after the first
+.bank 1
+:bank1_b
+set r1, $0ff0         ; step 4: yellow, in bank 1 again
 mov [r4.x], r1.x
 set r2, $04ff
 slp.w r2
-jmp :start            ; page 1 -> private
+jmp :start            ; bank 1 -> private

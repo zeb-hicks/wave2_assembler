@@ -57,7 +57,7 @@ pub enum BlockType {
     Memory = 0x01,
     /// Program code, as big-endian 16-bit words.
     Code = 0x02,
-    /// Code for a banked page: the bank id as a big-endian 16-bit word followed by the
+    /// Code for a bank: the bank id as a big-endian 16-bit word followed by the
     /// words to place at the start of the banked memory aperture (0x0100) when selected.
     Bank = 0x03,
 }
@@ -71,7 +71,7 @@ pub enum BinaryError {
         size: usize,
         limit: usize,
     },
-    #[error("binary {version} cannot store banked pages")]
+    #[error("binary {version} cannot store banks")]
     BanksUnsupported { version: BinaryVersion },
 }
 

@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, ops::Range};
 pub struct AssembledProgram {
     pub memory: Vec<u16>,
     pub code: Vec<u16>,
-    /// Code for each banked page, keyed by the bank id written to CBK to select it.
+    /// Code for each bank, keyed by the bank id written to CBK to select it.
     pub banks: BTreeMap<u16, Vec<u16>>,
     pub source_map: BTreeMap<usize, u16>,
 }
@@ -125,7 +125,7 @@ fn parse_memory_section(source: &str) -> Vec<u16> {
         let line = line.trim();
         if line.starts_with(".memory") {
             in_memory = true;
-        } else if line.starts_with(".code") || line.starts_with(".page") {
+        } else if line.starts_with(".code") || line.starts_with(".bank") {
             in_memory = false;
         } else if in_memory {
             memory_lines.push(line);

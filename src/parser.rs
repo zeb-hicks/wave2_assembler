@@ -16,7 +16,7 @@ use crate::{
 pub enum ParserSection {
     Memory,
     Code,
-    Page,
+    Bank,
 }
 
 pub struct Parser<'a> {
@@ -53,7 +53,7 @@ impl<'a> Parser<'a> {
             "code" => {
                 self.section = ParserSection::Code;
                 self.pending.push(Instruction::new(
-                    InstructionKind::Section { page: None },
+                    InstructionKind::Section { bank: None },
                     section_span,
                 ));
                 self.bump(ctx);
@@ -62,15 +62,15 @@ impl<'a> Parser<'a> {
                 self.section = ParserSection::Memory;
                 self.bump(ctx);
             }
-            "page" => {
+            "bank" => {
                 self.bump(ctx);
                 let operand_span = self.current.span();
-                let page = match self.current.kind() {
+                let bank = match self.current.kind() {
                     LexerToken::Number(n) => match u8::try_from(*n) {
-                        Ok(page) => Some(page),
+                        Ok(bank) => Some(bank),
                         Err(_) => {
                             ctx.add_diag(Diagnostic::new(
-                                format!("page index `{n}` is out of range, expected 0..=255"),
+                                format!("bank index `{n}` is out of range, expected 0..=255"),
                                 operand_span,
                             ));
                             None
@@ -78,16 +78,16 @@ impl<'a> Parser<'a> {
                     },
                     _ => {
                         ctx.add_diag(Diagnostic::new(
-                            String::from("expected a page index after `.page`"),
+                            String::from("expected a bank index after `.bank`"),
                             operand_span,
                         ));
                         None
                     }
                 };
-                if let Some(page) = page {
-                    self.section = ParserSection::Page;
+                if let Some(bank) = bank {
+                    self.section = ParserSection::Bank;
                     self.pending.push(Instruction::new(
-                        InstructionKind::Section { page: Some(page) },
+                        InstructionKind::Section { bank: Some(bank) },
                         section_span,
                     ));
                     self.bump(ctx);

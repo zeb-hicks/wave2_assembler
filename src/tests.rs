@@ -184,8 +184,8 @@ fn binary_version_parsing() {
 }
 
 #[test]
-fn page_sections_place_code_in_banks() {
-    let program = assemble(".memory\n000f\n.page 2\n:a\nnop\njmp :a\n.code\nhalt\n").unwrap();
+fn bank_sections_place_code_in_banks() {
+    let program = assemble(".memory\n000f\n.bank 2\n:a\nnop\njmp :a\n.code\nhalt\n").unwrap();
 
     assert_eq!(program.memory, vec![0x000f]);
     assert_eq!(program.code, vec![0x0000]);
@@ -194,9 +194,9 @@ fn page_sections_place_code_in_banks() {
 }
 
 #[test]
-fn jumps_across_pages_go_through_trampolines() {
+fn jumps_across_banks_go_through_trampolines() {
     let program =
-        assemble(".code\njmp :far\n:near\nhalt\n.page 1\n:far\njmp :near\njmp :far\n").unwrap();
+        assemble(".code\njmp :far\n:near\nhalt\n.bank 1\n:far\njmp :near\njmp :far\n").unwrap();
 
     // the jump from private memory targets a trampoline placed after the private code
     assert_eq!(&program.code[..4], &[0xffd6, 0x0043, 0x0000, 0xefd7]);
@@ -205,33 +205,34 @@ fn jumps_across_pages_go_through_trampolines() {
     assert_eq!(program.code[9], 0x0311);
     assert_eq!(program.code[11], 0x0011);
     assert_eq!(&program.code[18..], &[0xffd6, 0x0100]);
-    // jumps within a page and back to private memory are direct
+    // jumps within a bank and back to private memory are direct
     assert_eq!(program.banks[&0x11], vec![0xffd6, 0x0042, 0xffd6, 0x0100]);
 }
 
 #[test]
 fn trampolines_are_shared_per_target_label() {
-    let program = assemble(".code\njmp :far\njmp :far\n.page 1\n:far\nhalt\n").unwrap();
+    let program = assemble(".code\njmp :far\njmp :far\n.bank 1\n:far\nhalt\n").unwrap();
 
     assert_eq!(program.code.len(), 4 + 17);
     assert_eq!(program.code[1], program.code[3]);
 }
 
 #[test]
-fn label_literals_cannot_cross_pages() {
+fn label_literals_cannot_cross_banks() {
     let diagnostics =
-        assemble_with_diagnostics(".page 1\n:far\nhalt\n.code\nset r0, :far\n").unwrap_err();
+        assemble_with_diagnostics(".bank 1\n:far\nhalt\n.code\nset r0, :far\n").unwrap_err();
 
     assert_eq!(diagnostics.len(), 1);
-    assert!(diagnostics[0].message.contains("different page"));
+    assert!(diagnostics[0].message.contains("different bank"));
 }
 
 #[test]
-fn rejects_out_of_range_page_and_overlong_private_code() {
-    assert!(assemble_with_diagnostics(".page 256\nnop\n").is_err());
+fn rejects_out_of_range_bank_and_overlong_private_code() {
+    assert!(assemble_with_diagnostics(".bank 256\nnop\n").is_err());
+    assert!(assemble_with_diagnostics(".page 1\nnop\n").is_err());
 
     let nops = "nop\n".repeat(0xc1);
-    assert!(assemble_with_diagnostics(&format!(".code\n{nops}.page 0\nnop\n")).is_err());
+    assert!(assemble_with_diagnostics(&format!(".code\n{nops}.bank 0\nnop\n")).is_err());
     assert!(assemble_with_diagnostics(&format!(".code\n{nops}")).is_ok());
 }
 

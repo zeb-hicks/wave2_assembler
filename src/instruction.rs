@@ -117,8 +117,8 @@ pub enum InstructionKind {
     XNor { src: RegSelector, dst: RegSelector, },
 
     /// Switches the section that following code is emitted into, `None` is the private
-    /// memory region and `Some(n)` is banked page `n`.
-    Section { page: Option<u8> },
+    /// memory region and `Some(n)` is bank `n`.
+    Section { bank: Option<u8> },
     LabelDefinition { label: u64 },
     LabelJump { label: u64 },
     LabelLiteral { label: u64 },
