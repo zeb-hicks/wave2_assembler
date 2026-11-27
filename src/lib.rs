@@ -123,9 +123,9 @@ fn parse_memory_section(source: &str) -> Vec<u16> {
 
     for line in source.lines() {
         let line = line.trim();
-        if line.starts_with(".memory") {
+        if line.trim().starts_with(".memory") {
             in_memory = true;
-        } else if line.starts_with(".code") || line.starts_with(".bank") {
+        } else if line.trim().starts_with(".code") || line.trim().starts_with(".bank") {
             in_memory = false;
         } else if in_memory {
             memory_lines.push(line);
