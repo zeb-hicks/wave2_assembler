@@ -14,14 +14,13 @@ const BANK_START: u16 = 0x0100;
 const BANK_WORDS: usize = 0x200;
 /// The bank id selected by bank `n` is `FIRST_BANK_ID + n`.
 pub const FIRST_BANK_ID: u16 = 0x10;
-/// Address of the CBK register in the VM control area.
-const CBK_ADDRESS: u16 = 0x0311;
+/// Address of the vector containing both CBK mirrors in its y and z words.
+const CBK_VECTOR_ADDRESS: u16 = 0x0310;
 
-/// Registers clobbered (and restored) by bank switching trampolines: `r6` holds the address
-/// of CBK while `r5` holds the bank id to write.
+/// `r6.x` holds the address of the CBK vector and is saved and restored by the trampoline.
 const TRAMPOLINE_PTR: u8 = 0xe;
-const TRAMPOLINE_VAL: u8 = 0xd;
-const TRAMPOLINE_LEN: usize = 17;
+const TRAMPOLINE_ENTRY_LEN: usize = 5;
+const TRAMPOLINE_LEN: usize = 9;
 
 /// `None` is the private memory region, `Some(n)` is bank `n`.
 type Bank = Option<u8>;
@@ -89,7 +88,7 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
         }
     }
 
-    // Jumps into a different bank go through a trampoline in private memory
+    // Jumps into a different bank go through a per-target entry and shared trampoline.
     let trampoline_base = PRIVATE_START.wrapping_add(private_len as u16);
     let mut trampolines: Vec<(u64, u8, u16)> = Vec::new();
     let mut trampoline_index: HashMap<u64, usize> = HashMap::new();
@@ -107,7 +106,10 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
                                 trampolines.push((*label, target, addr));
                                 trampolines.len() - 1
                             });
-                            let tramp_end = trampoline_base as usize + (index + 1) * TRAMPOLINE_LEN;
+                            let tramp_end = PRIVATE_START as usize
+                                + private_len
+                                + trampolines.len() * TRAMPOLINE_ENTRY_LEN
+                                + TRAMPOLINE_LEN;
                             if tramp_end > PRIVATE_END as usize {
                                 diagnostics.push(Diagnostic::new(
                                     String::from(
@@ -116,7 +118,9 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
                                     *span,
                                 ));
                             }
-                            out.push(trampoline_base.wrapping_add((index * TRAMPOLINE_LEN) as u16));
+                            out.push(
+                                trampoline_base.wrapping_add((index * TRAMPOLINE_ENTRY_LEN) as u16),
+                            );
                         }
                         _ => out.push(addr),
                     },
@@ -158,9 +162,18 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
     }
 
     let mut code = resolved.remove(&None).unwrap_or_default();
-    for (index, (_, bank, target)) in trampolines.iter().enumerate() {
-        let base = trampoline_base + (index * TRAMPOLINE_LEN) as u16;
-        code.extend(trampoline(base, FIRST_BANK_ID + u16::from(*bank), *target));
+    if !trampolines.is_empty() {
+        let shared_base = trampoline_base + (trampolines.len() * TRAMPOLINE_ENTRY_LEN) as u16;
+        for (_, bank, target) in &trampolines {
+            code.extend([
+                op_from_parts(0xf, 0xf, 0x1, opcode::LOAD),
+                shared_base,
+                0,
+                FIRST_BANK_ID + u16::from(*bank),
+                *target,
+            ]);
+        }
+        code.extend(trampoline(shared_base));
     }
     let banks = resolved
         .into_iter()
@@ -175,43 +188,26 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
     })
 }
 
-/// Builds the code that switches to `bank` and jumps to `target` without disturbing any
-/// registers. The two scratch registers are saved into words of the trampoline itself (the
-/// private memory it lives in is writable) and restored before the final jump, which needs
-/// no register since it loads the program counter from an inline literal.
-fn trampoline(base: u16, bank: u16, target: u16) -> [u16; TRAMPOLINE_LEN] {
+/// Switches banks and jumps using `ri = [pc, 0, bank, target]`, preserving `r6`.
+/// The saved pointer occupies writable private code, so this routine is not reentrant.
+fn trampoline(base: u16) -> [u16; TRAMPOLINE_LEN] {
     let ptr = TRAMPOLINE_PTR;
-    let val = TRAMPOLINE_VAL;
     let ri = 0xf;
     let load_inline = |reg| op_from_parts(reg, ri, 0xd, opcode::LOAD);
     let store_inline = |reg| op_from_parts(reg, ri, 0xd, opcode::STORE);
-    let store_via = |value, pointer| op_from_parts(value, pointer, 0xc, opcode::STORE);
 
     let save_ptr = base + 1;
-    let save_val = base + 11;
     [
-        // save the pointer register into the word following this instruction
         store_inline(ptr),
         0,
-        // save the value register into the literal of its own restore below
         load_inline(ptr),
-        save_val,
-        store_via(val, ptr),
-        // write the bank id to CBK
-        load_inline(ptr),
-        CBK_ADDRESS,
-        load_inline(val),
-        bank,
-        store_via(val, ptr),
-        // restore the value register, then the pointer register
-        load_inline(val),
-        0,
+        CBK_VECTOR_ADDRESS,
+        // The VM writes y before z, leaving the second CBK mirror's bank selected.
+        op_from_parts(ri, ptr, 0, opcode::STORE),
         load_inline(ptr),
         save_ptr,
         op_from_parts(ptr, ptr, 0xc, opcode::LOAD),
-        // jump to the target offset in the new bank
-        load_inline(ri),
-        target,
+        op_from_parts(ri, 0x5, 0x7, opcode::SWIZZLE),
     ]
 }
 

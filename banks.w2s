@@ -2,8 +2,8 @@
 ;
 ; The ship colour is changed once per step while execution hops
 ;   private -> bank 1 -> bank 2 -> bank 1 (again) -> private -> ...
-; r5 and r6 are the registers used by the bank switching trampolines, so they hold
-; canary values. If a jump ever modifies them the ship turns white and the program halts.
+; r5 and r6 hold canary values. If a jump ever modifies them the ship turns white
+; and the program halts. The trampoline uses and restores r6.x.
 
 .code
 set r5, $1234         ; canary

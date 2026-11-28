@@ -198,23 +198,72 @@ fn jumps_across_banks_go_through_trampolines() {
     let program =
         assemble(".code\njmp :far\n:near\nhalt\n.bank 1\n:far\njmp :near\njmp :far\n").unwrap();
 
-    // the jump from private memory targets a trampoline placed after the private code
-    assert_eq!(&program.code[..4], &[0xffd6, 0x0043, 0x0000, 0xefd7]);
-    assert_eq!(program.code.len(), 3 + 17);
-    // which writes the bank id to CBK and finally jumps to the offset within the bank
-    assert_eq!(program.code[9], 0x0311);
-    assert_eq!(program.code[11], 0x0011);
-    assert_eq!(&program.code[18..], &[0xffd6, 0x0100]);
-    // jumps within a bank and back to private memory are direct
+    assert_eq!(
+        program.code,
+        [
+            0xffd6, 0x0043, 0x0000, // private code
+            0xff16, 0x0048, 0x0000, 0x0011, 0x0100, // target entry
+            0xefd7, 0x0000, 0xefd6, 0x0310, 0xfe07, 0xefd6, 0x0049, 0xeec6, 0xf575,
+        ]
+    );
     assert_eq!(program.banks[&0x11], vec![0xffd6, 0x0042, 0xffd6, 0x0100]);
 }
 
 #[test]
-fn trampolines_are_shared_per_target_label() {
-    let program = assemble(".code\njmp :far\njmp :far\n.bank 1\n:far\nhalt\n").unwrap();
+fn target_entries_are_deduplicated_and_share_one_trampoline() {
+    let program = assemble(
+        ".code\njmp :far\njmp :far\njmp :other\n.bank 1\n:far\nhalt\n.bank 255\nnop\n:other\nhalt\n",
+    )
+    .unwrap();
 
-    assert_eq!(program.code.len(), 4 + 17);
+    assert_eq!(program.code.len(), 6 + 2 * 5 + 9);
     assert_eq!(program.code[1], program.code[3]);
+    assert_eq!(program.code[5], program.code[1] + 5);
+    assert_eq!(&program.code[6..11], &[0xff16, 0x0050, 0, 0x11, 0x100]);
+    assert_eq!(&program.code[11..16], &[0xff16, 0x0050, 0, 0x10f, 0x101]);
+}
+
+#[test]
+fn conditional_bank_jumps_keep_their_skip_and_source_addresses() {
+    let program =
+        assemble(".code\njeq r0, :far\njne r1, :far\nhalt\n.bank 1\n:far\nhalt\n").unwrap();
+
+    assert_eq!(program.code.len(), 11 + 5 + 9);
+    assert_eq!(program.code[2], 0x0f96);
+    assert_eq!(program.code[7], 0x0f96);
+    assert_eq!(program.code[4], 0x004b);
+    assert_eq!(program.code[9], 0x004b);
+    assert_eq!(program.source_map.get(&1), Some(&0x0040));
+    assert_eq!(program.source_map.get(&2), Some(&0x0045));
+    assert_eq!(program.source_map.get(&3), Some(&0x004a));
+}
+
+#[test]
+fn shared_trampoline_capacity_includes_all_entries() {
+    for (jumps, banks, available_nops) in [
+        ("jmp :a\n", ".bank 1\n:a\nhalt\n", 176),
+        (
+            "jmp :a\njmp :b\n",
+            ".bank 1\n:a\nhalt\n.bank 2\n:b\nhalt\n",
+            169,
+        ),
+    ] {
+        let source = |n| format!(".code\n{}{jumps}{banks}", "nop\n".repeat(n));
+        assert_eq!(assemble(&source(available_nops)).unwrap().code.len(), 192);
+        let diagnostics = assemble_with_diagnostics(&source(available_nops + 1)).unwrap_err();
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.message.contains("no room left in private memory")));
+    }
+}
+
+#[test]
+fn direct_jumps_do_not_create_trampolines() {
+    let program =
+        assemble(".code\n:private\njmp :private\n.bank 1\n:local\njmp :local\njmp :private\n")
+            .unwrap();
+    assert_eq!(program.code, [0xffd6, 0x0040]);
+    assert_eq!(program.banks[&0x11], [0xffd6, 0x0100, 0xffd6, 0x0040]);
 }
 
 #[test]
