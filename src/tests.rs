@@ -201,51 +201,56 @@ fn jumps_across_banks_go_through_trampolines() {
     assert_eq!(
         program.code,
         [
-            0xffd6, 0x0043, 0x0000, // private code
-            0xff16, 0x0048, 0x0000, 0x0011, 0x0100, // target entry
-            0xefd7, 0x0000, 0xefd6, 0x0310, 0xfe07, 0xefd6, 0x0049, 0xeec6, 0xf575,
+            0xff16, 0x0046, 0x0000, 0x0011, 0x0100, 0x0000, 0xefd7, 0x0000, 0xefd6, 0x0310, 0xfe07,
+            0xefd6, 0x0047, 0xeec6, 0xf575,
         ]
     );
-    assert_eq!(program.banks[&0x11], vec![0xffd6, 0x0042, 0xffd6, 0x0100]);
+    assert_eq!(program.banks[&0x11], vec![0xffd6, 0x0045, 0xffd6, 0x0100]);
 }
 
 #[test]
-fn target_entries_are_deduplicated_and_share_one_trampoline() {
+fn bank_jumps_inline_their_entries_and_share_one_trampoline() {
     let program = assemble(
         ".code\njmp :far\njmp :far\njmp :other\n.bank 1\n:far\nhalt\n.bank 255\nnop\n:other\nhalt\n",
     )
     .unwrap();
 
-    assert_eq!(program.code.len(), 6 + 2 * 5 + 9);
-    assert_eq!(program.code[1], program.code[3]);
-    assert_eq!(program.code[5], program.code[1] + 5);
-    assert_eq!(&program.code[6..11], &[0xff16, 0x0050, 0, 0x11, 0x100]);
-    assert_eq!(&program.code[11..16], &[0xff16, 0x0050, 0, 0x10f, 0x101]);
+    assert_eq!(program.code.len(), 3 * 5 + 9);
+    assert_eq!(&program.code[..5], &[0xff16, 0x004f, 0, 0x11, 0x100]);
+    assert_eq!(&program.code[5..10], &[0xff16, 0x004f, 0, 0x11, 0x100]);
+    assert_eq!(&program.code[10..15], &[0xff16, 0x004f, 0, 0x10f, 0x101]);
 }
 
 #[test]
-fn conditional_bank_jumps_keep_their_skip_and_source_addresses() {
+fn conditional_bank_jumps_branch_over_inline_entries() {
     let program =
         assemble(".code\njeq r0, :far\njne r1, :far\nhalt\n.bank 1\n:far\nhalt\n").unwrap();
 
-    assert_eq!(program.code.len(), 11 + 5 + 9);
+    assert_eq!(program.code.len(), 25 + 9);
     assert_eq!(program.code[2], 0x0f96);
-    assert_eq!(program.code[7], 0x0f96);
-    assert_eq!(program.code[4], 0x004b);
-    assert_eq!(program.code[9], 0x004b);
+    assert_eq!(
+        &program.code[3..12],
+        &[0xffd6, 0x47, 0xffd6, 0x4c, 0xff16, 0x59, 0, 0x11, 0x100]
+    );
+    assert_eq!(program.code[14], 0x0f96);
+    assert_eq!(
+        &program.code[15..24],
+        &[0xffd6, 0x53, 0xffd6, 0x58, 0xff16, 0x59, 0, 0x11, 0x100]
+    );
     assert_eq!(program.source_map.get(&1), Some(&0x0040));
-    assert_eq!(program.source_map.get(&2), Some(&0x0045));
-    assert_eq!(program.source_map.get(&3), Some(&0x004a));
+    assert_eq!(program.source_map.get(&2), Some(&0x004c));
+    assert_eq!(program.source_map.get(&3), Some(&0x0058));
 }
 
 #[test]
-fn shared_trampoline_capacity_includes_all_entries() {
+fn shared_trampoline_capacity_includes_inline_entries() {
     for (jumps, banks, available_nops) in [
-        ("jmp :a\n", ".bank 1\n:a\nhalt\n", 176),
+        ("jmp :a\n", ".bank 1\n:a\nhalt\n", 178),
+        ("jeq r0, :a\n", ".bank 1\n:a\nhalt\n", 171),
         (
             "jmp :a\njmp :b\n",
             ".bank 1\n:a\nhalt\n.bank 2\n:b\nhalt\n",
-            169,
+            173,
         ),
     ] {
         let source = |n| format!(".code\n{}{jumps}{banks}", "nop\n".repeat(n));
@@ -255,6 +260,66 @@ fn shared_trampoline_capacity_includes_all_entries() {
             .iter()
             .any(|d| d.message.contains("no room left in private memory")));
     }
+}
+
+#[test]
+fn bank_jump_growth_updates_bank_labels_and_capacity() {
+    let program = assemble(
+        ".code\njmp :start\n.bank 1\n:start\njmp :other\n:after\njmp :after\n.bank 2\n:other\njmp :after\n",
+    )
+    .unwrap();
+    assert_eq!(
+        program.banks[&0x11],
+        [0xff16, 0x45, 0, 0x12, 0x100, 0xffd6, 0x105]
+    );
+    assert_eq!(program.banks[&0x12], [0xff16, 0x45, 0, 0x11, 0x105]);
+
+    let source = |n| {
+        format!(
+            ".bank 1\n{}jmp :other\n.bank 2\n:other\nhalt\n",
+            "nop\n".repeat(n)
+        )
+    };
+    assert_eq!(assemble(&source(507)).unwrap().banks[&0x11].len(), 512);
+    assert!(assemble_with_diagnostics(&source(508))
+        .unwrap_err()
+        .iter()
+        .any(|d| d.message.contains("bank code is 513 words")));
+    let conditional = |n| {
+        format!(
+            ".bank 1\n{}jne r0, :other\n.bank 2\n:other\nhalt\n",
+            "nop\n".repeat(n)
+        )
+    };
+    assert_eq!(assemble(&conditional(500)).unwrap().banks[&0x11].len(), 512);
+    assert!(assemble_with_diagnostics(&conditional(501))
+        .unwrap_err()
+        .iter()
+        .any(|d| d.message.contains("bank code is 513 words")));
+}
+
+#[test]
+fn expanded_jumps_relocate_literals_and_repeated_sections() {
+    let program = assemble(
+        ".code\njmp :first\n:local\nset r0, :local\n.bank 1\n:first\njmp :second\n.bank 2\n:second\nhalt\n.bank 1\nset r1, :later\n:later\njmp :local\n",
+    )
+    .unwrap();
+    assert_eq!(
+        &program.code[..7],
+        &[0xff16, 0x47, 0, 0x11, 0x100, 0x8fd6, 0x45]
+    );
+    assert_eq!(
+        program.banks[&0x11],
+        [0xff16, 0x47, 0, 0x12, 0x100, 0x9fd6, 0x107, 0xffd6, 0x45]
+    );
+}
+
+#[test]
+fn numeric_and_same_bank_conditional_jumps_remain_direct() {
+    let program = assemble(".code\njeq r0, :local\njne r1, $1234\n:local\nhalt\n").unwrap();
+    assert_eq!(program.code.len(), 11);
+    assert_eq!(&program.code[2..5], &[0x0f96, 0xffd6, 0x4a]);
+    assert_eq!(&program.code[7..10], &[0x0f96, 0xffd6, 0x1234]);
 }
 
 #[test]

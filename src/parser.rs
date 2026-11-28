@@ -623,9 +623,18 @@ impl<'a> Parser<'a> {
 
         let operand_span = self.current.span();
         let k = match &self.current.kind() {
-            LexerToken::Label(label) => InstructionKind::LabelJump {
-                label: hash_label(label),
-            },
+            LexerToken::Label(label) => {
+                let jump = Instruction::new(
+                    InstructionKind::LabelJump {
+                        label: hash_label(label),
+                        conditional: false,
+                        target_span: operand_span,
+                    },
+                    span_start,
+                );
+                self.bump(ctx);
+                return vec![jump];
+            }
             LexerToken::Number(num) => InstructionKind::Raw { val: *num },
             _ => {
                 ctx.add_diag(Diagnostic::new(
@@ -684,9 +693,18 @@ impl<'a> Parser<'a> {
 
         let operand_span = self.current.span();
         let k = match &self.current.kind() {
-            LexerToken::Label(label) => InstructionKind::LabelJump {
-                label: hash_label(label),
-            },
+            LexerToken::Label(label) => {
+                let jump = Instruction::new(
+                    InstructionKind::LabelJump {
+                        label: hash_label(label),
+                        conditional: true,
+                        target_span: operand_span,
+                    },
+                    span_start,
+                );
+                self.bump(ctx);
+                return vec![first, sub, jump];
+            }
             LexerToken::Number(num) => InstructionKind::Raw { val: *num },
             _ => {
                 ctx.add_diag(Diagnostic::new(

@@ -19,7 +19,6 @@ const CBK_VECTOR_ADDRESS: u16 = 0x0310;
 
 /// `r6.x` holds the address of the CBK vector and is saved and restored by the trampoline.
 const TRAMPOLINE_PTR: u8 = 0xe;
-const TRAMPOLINE_ENTRY_LEN: usize = 5;
 const TRAMPOLINE_LEN: usize = 9;
 
 /// `None` is the private memory region, `Some(n)` is bank `n`.
@@ -39,6 +38,19 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
     let mut diagnostics = Vec::new();
 
     let mut labels: HashMap<u64, (Bank, u16)> = HashMap::new();
+    let mut label_banks = HashMap::new();
+    for inst in insts {
+        match *inst.kind() {
+            InstructionKind::Section { bank } => current = bank,
+            InstructionKind::LabelDefinition { label } => {
+                label_banks.entry(label).or_insert(current);
+            }
+            _ => {}
+        }
+    }
+    current = None;
+    let mut lengths: BTreeMap<Bank, usize> = BTreeMap::new();
+    let mut bank_jump_span = None;
 
     for inst in insts.iter() {
         let span = inst.span();
@@ -53,45 +65,78 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
             None => PRIVATE_START,
             Some(_) => BANK_START,
         };
-        source_map.push((span.low(), base.wrapping_add(words.len() as u16)));
+        let len = lengths.entry(current).or_default();
+        source_map.push((span.low(), base.wrapping_add(*len as u16)));
 
         for gi in gen_inst(inst.clone()) {
             if let GI::LabelDefinition(label) = gi {
                 if labels.contains_key(&label) {
                     diagnostics.push(Diagnostic::new(format!("Duplicate label: {}", label), span));
                 } else {
-                    labels.insert(label, (current, base.wrapping_add(words.len() as u16)));
+                    labels.insert(label, (current, base.wrapping_add(*len as u16)));
                 }
             } else {
+                let size = match gi {
+                    GI::JumpToLabel(label, target_span, conditional) => {
+                        let cross_bank = matches!(
+                            label_banks.get(&label),
+                            Some(Some(target)) if Some(*target) != current
+                        );
+                        if cross_bank {
+                            bank_jump_span.get_or_insert(target_span);
+                            source_map.push((
+                                target_span.low(),
+                                base.wrapping_add((*len + if conditional { 9 } else { 4 }) as u16),
+                            ));
+                            if conditional {
+                                10
+                            } else {
+                                5
+                            }
+                        } else if conditional {
+                            source_map
+                                .push((target_span.low(), base.wrapping_add((*len + 2) as u16)));
+                            3
+                        } else {
+                            source_map
+                                .push((target_span.low(), base.wrapping_add((*len + 1) as u16)));
+                            2
+                        }
+                    }
+                    _ => 1,
+                };
+                *len += size;
                 words.push(gi);
             }
         }
     }
 
     let uses_banks = banks.keys().any(Option::is_some);
-    let private_len = banks.get(&None).map_or(0, Vec::len);
+    let private_len = lengths.get(&None).copied().unwrap_or(0);
     if uses_banks && PRIVATE_START as usize + private_len > PRIVATE_END as usize {
         diagnostics.push(Diagnostic::new(
             String::from("private code does not fit below the banked memory aperture (0x0100)"),
             bank_spans.get(&None).copied().unwrap_or(Span::DUMMY),
         ));
     }
-    for (bank, words) in &banks {
-        if bank.is_some() && words.len() > BANK_WORDS {
+    for (bank, len) in &lengths {
+        if bank.is_some() && *len > BANK_WORDS {
             diagnostics.push(Diagnostic::new(
-                format!(
-                    "bank code is {} words, but a bank holds {BANK_WORDS}",
-                    words.len()
-                ),
+                format!("bank code is {} words, but a bank holds {BANK_WORDS}", len),
                 bank_spans.get(bank).copied().unwrap_or(Span::DUMMY),
             ));
         }
     }
 
-    // Jumps into a different bank go through a per-target entry and shared trampoline.
     let trampoline_base = PRIVATE_START.wrapping_add(private_len as u16);
-    let mut trampolines: Vec<(u64, u8, u16)> = Vec::new();
-    let mut trampoline_index: HashMap<u64, usize> = HashMap::new();
+    if let Some(span) = bank_jump_span {
+        if PRIVATE_START as usize + private_len + TRAMPOLINE_LEN > PRIVATE_END as usize {
+            diagnostics.push(Diagnostic::new(
+                String::from("no room left in private memory for the bank jump trampoline"),
+                span,
+            ));
+        }
+    }
 
     let mut resolved: BTreeMap<Bank, Vec<u16>> = BTreeMap::new();
     for (bank, words) in &banks {
@@ -99,37 +144,41 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
         for gi in words {
             match gi {
                 GI::Instruction(inst) => out.push(*inst),
-                GI::JumpToLabel(label, span) => match labels.get(label) {
+                GI::JumpToLabel(label, span, conditional) => match labels.get(label) {
                     Some(&(target_bank, addr)) => match target_bank {
                         Some(target) if target_bank != *bank => {
-                            let index = *trampoline_index.entry(*label).or_insert_with(|| {
-                                trampolines.push((*label, target, addr));
-                                trampolines.len() - 1
-                            });
-                            let tramp_end = PRIVATE_START as usize
-                                + private_len
-                                + trampolines.len() * TRAMPOLINE_ENTRY_LEN
-                                + TRAMPOLINE_LEN;
-                            if tramp_end > PRIVATE_END as usize {
-                                diagnostics.push(Diagnostic::new(
-                                    String::from(
-                                        "no room left in private memory for the bank jump trampoline",
-                                    ),
-                                    *span,
-                                ));
+                            if *conditional {
+                                // The original conditional skips two words, so use two short
+                                // jumps to select the inline entry or the following instruction.
+                                let base = if bank.is_some() {
+                                    BANK_START
+                                } else {
+                                    PRIVATE_START
+                                };
+                                let entry = base.wrapping_add((out.len() + 5) as u16);
+                                let after = base.wrapping_add((out.len() + 10) as u16);
+                                out.extend([0x0f96, 0xffd6, entry, 0xffd6, after]);
                             }
-                            out.push(
-                                trampoline_base.wrapping_add((index * TRAMPOLINE_ENTRY_LEN) as u16),
-                            );
+                            out.extend([
+                                op_from_parts(0xf, 0xf, 0x1, opcode::LOAD),
+                                trampoline_base,
+                                0,
+                                FIRST_BANK_ID + u16::from(target),
+                                addr,
+                            ]);
                         }
-                        _ => out.push(addr),
+                        _ => {
+                            if *conditional {
+                                out.push(0x0f96);
+                            }
+                            out.extend([0xffd6, addr]);
+                        }
                     },
                     None => {
                         diagnostics.push(Diagnostic::new(
                             format!("Undefined label: {}", label),
                             *span,
                         ));
-                        out.push(0);
                     }
                 },
                 GI::LabelLiteral(label, span) => match labels.get(label) {
@@ -162,18 +211,8 @@ pub fn gen_with_source_map(insts: &[Instruction]) -> Result<Generated, Vec<Diagn
     }
 
     let mut code = resolved.remove(&None).unwrap_or_default();
-    if !trampolines.is_empty() {
-        let shared_base = trampoline_base + (trampolines.len() * TRAMPOLINE_ENTRY_LEN) as u16;
-        for (_, bank, target) in &trampolines {
-            code.extend([
-                op_from_parts(0xf, 0xf, 0x1, opcode::LOAD),
-                shared_base,
-                0,
-                FIRST_BANK_ID + u16::from(*bank),
-                *target,
-            ]);
-        }
-        code.extend(trampoline(shared_base));
+    if bank_jump_span.is_some() {
+        code.extend(trampoline(trampoline_base));
     }
     let banks = resolved
         .into_iter()
@@ -216,7 +255,7 @@ pub enum GI {
     Instruction(u16),
     LabelDefinition(u64),
     LabelLiteral(u64, Span),
-    JumpToLabel(u64, Span),
+    JumpToLabel(u64, Span, bool),
 }
 
 fn gen_inst(inst: Instruction) -> Vec<GI> {
@@ -227,8 +266,12 @@ fn gen_inst(inst: Instruction) -> Vec<GI> {
         LabelDefinition { label } => {
             vec![GI::LabelDefinition(label)]
         }
-        LabelJump { label } => {
-            vec![GI::JumpToLabel(label, span)]
+        LabelJump {
+            label,
+            conditional,
+            target_span,
+        } => {
+            vec![GI::JumpToLabel(label, target_span, conditional)]
         }
         LabelLiteral { label } => {
             vec![GI::LabelLiteral(label, span)]

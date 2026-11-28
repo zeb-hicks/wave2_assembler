@@ -10,37 +10,11 @@ Assembler for the [Wave2](https://github.com/Meisaka/MeiVM2/) architecture.
 ---
 ### Contents
 
-- [Example](#example)
 - [Instruction Set](#instruction-set)
 - [Banks](#banks)
 - [Install](#install)
 - [Usage](#usage)
 - [Library](#library)
-
-<a name="example"></a>
-
-Private memory (`0x0040`..`0x00ff`) only holds 192 words. Larger programs can place code in banks, which are mapped at `0x0100`..`0x02ff` by writing a bank id to the `CBK` register at `0x0311`.
-
-```w2s
-.code
-set r5, $1234       ; r0-r6 are preserved across bank jumps
-jmp :work           ; jumps into bank 2 via a generated trampoline
-
-:done
-halt
-
-.bank 2             ; bank id 0x12 (0x10 + bank index), code starts at 0x0100
-:work
-set r0, $beef
-jmp :done           ; private code is always visible, so this is a plain jump
-```
-
-- `.bank N` selects bank `N` (0..=255, bank id `0x10 + N`) for the code that follows, `.code` returns to private memory. Repeating a `.bank N` continues where that bank left off. A bank holds up to 512 words.
-- `jmp`, `jeq` and `jne` to a label in a *different* bank jump through a five-word entry for that target and a shared nine-word trampoline, appended after private code. Repeated jumps to the same target share its entry. The trampoline preserves `r0`–`r6` and clears `ri.y`, `ri.z` and `ri.w` on a taken cross-bank jump; an untaken conditional jump does not use it. Private code, entries and trampoline must fit below `0x0100`.
-- The shared trampoline saves `r6.x` in its own writable private code, so it is not reentrant. It writes zero and the destination bank to the two CBK mirrors at `0x0311` and `0x0312` in one vector store. This relies on the VM processing the `y` write before the `z` write, as the available MeiVM2 implementation does; the architecture documentation does not explicitly guarantee that order.
-- Jumps within a bank, or from a bank to private memory, are direct.
-- A label in a bank cannot be used as a `set` literal from another bank, since the raw address is only valid while that bank is selected.
-- Binary output with banks requires `--binary-version v2`; see [Binary formats](#binary-formats).
 
 <a name="install"></a>
 

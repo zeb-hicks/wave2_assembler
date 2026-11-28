@@ -120,7 +120,7 @@ pub enum InstructionKind {
     /// memory region and `Some(n)` is bank `n`.
     Section { bank: Option<u8> },
     LabelDefinition { label: u64 },
-    LabelJump { label: u64 },
+    LabelJump { label: u64, conditional: bool, target_span: Span },
     LabelLiteral { label: u64 },
 
     Raw { val: u16, }
