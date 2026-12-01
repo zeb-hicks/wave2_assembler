@@ -366,3 +366,71 @@ fn binary_banks() {
         })
     );
 }
+
+#[test]
+fn every_decodable_word_reassembles_to_itself() {
+    let words: Vec<u16> = (0..=u16::MAX)
+        .filter(|&word| decode_word(word).is_some())
+        .collect();
+    let lines: Vec<String> = words
+        .iter()
+        .map(|&word| decode_word(word).unwrap())
+        .collect();
+    let program = assemble(&format!(".code\n{}\n", lines.join("\n"))).unwrap();
+
+    let mismatches: Vec<(String, u16, u16)> = lines
+        .iter()
+        .zip(words.iter().zip(&program.code))
+        .filter(|(_, (word, emitted))| word != emitted)
+        .map(|(line, (word, emitted))| (line.clone(), *word, *emitted))
+        .take(10)
+        .collect();
+    assert!(mismatches.is_empty(), "mismatches: {mismatches:04x?}");
+    assert_eq!(program.code.len(), words.len());
+}
+
+#[test]
+fn jmp_idiom_disassembles_with_its_offset_word() {
+    let words = [0xFFD6, 0x0042, 0x0000];
+    let lines = disassemble(&words);
+
+    assert_eq!(lines, vec!["jmp $0042", "halt"]);
+    assert_eq!(assemble(&lines.join("\n")).unwrap().code, words);
+}
+
+#[test]
+fn decompiled_source_reassembles_to_the_same_program() {
+    let program = assemble(
+        ".memory\n000f ff00\n.code\nnop\nmov r0.xy, r1.xy\nswi r2.yxzw\nsleep 3\n.bank 2\nadd.b r0, r0, r1\nhalt\n",
+    )
+    .unwrap();
+
+    let again = assemble(&decompile(&program)).unwrap();
+
+    assert_eq!(again.memory, program.memory);
+    assert_eq!(again.code, program.code);
+    assert_eq!(again.banks, program.banks);
+}
+
+#[test]
+fn parse_binary_inverts_build_binary() {
+    let flat = assemble(".memory\n000f ff00\n.code\nnop\nhalt\n").unwrap();
+    let parsed = parse_binary(&build_binary(BinaryVersion::V1, &flat).unwrap()).unwrap();
+    assert_eq!(parsed.memory, flat.memory);
+    assert_eq!(parsed.code, flat.code);
+
+    let banked = assemble(".code\nnop\n.bank 3\nhalt\n").unwrap();
+    let parsed = parse_binary(&build_binary(BinaryVersion::V2, &banked).unwrap()).unwrap();
+    assert_eq!(parsed.code, banked.code);
+    assert_eq!(parsed.banks, banked.banks);
+}
+
+#[test]
+fn parse_hex_words_ignores_whitespace_and_comments() {
+    assert_eq!(
+        parse_hex_words("0fd6 ; comment with ce\n0000\n").unwrap(),
+        vec![0x0fd6, 0x0000]
+    );
+    assert!(parse_hex_words("000").is_err());
+    assert!(parse_hex_words("zzzz").is_err());
+}

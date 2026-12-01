@@ -1,6 +1,7 @@
 pub mod binary;
 mod codegen;
 mod diag;
+mod disasm;
 mod instruction;
 mod lexer;
 mod parser;
@@ -10,7 +11,8 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-pub use binary::{build_binary, BinaryError, BinaryVersion};
+pub use binary::{build_binary, parse_binary, BinaryError, BinaryVersion};
+pub use disasm::{decode_word, decompile, disassemble, parse_hex_words};
 
 use std::{collections::BTreeMap, ops::Range};
 

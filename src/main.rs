@@ -32,6 +32,9 @@ struct Cli {
     /// Log level, valid values are: OFF, ERROR, WARN, INFO, DEBUG, TRACE
     #[arg(short, long, default_value_t = LevelFilter::Warn)]
     log_level: LevelFilter,
+    /// Disassemble a Wave2 binary or whitespace-separated hex words into assembly
+    #[arg(short, long, default_value_t = false, conflicts_with = "binary")]
+    decompile: bool,
 }
 
 fn main() -> eyre::Result<()> {
@@ -48,6 +51,31 @@ fn main() -> eyre::Result<()> {
     };
 
     let mut reader = cli.input.into_reader()?;
+    if cli.decompile {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        let program = if bytes.starts_with(b"MWvm") {
+            waveasm::parse_binary(&bytes)?
+        } else {
+            let text = String::from_utf8(bytes).context("hex input is not valid UTF-8")?;
+            waveasm::AssembledProgram {
+                memory: Vec::new(),
+                code: waveasm::parse_hex_words(&text).map_err(|reason| eyre::eyre!(reason))?,
+                banks: Default::default(),
+                source_map: Default::default(),
+            }
+        };
+        let source = waveasm::decompile(&program);
+        match cli.output {
+            Some(output) => {
+                fs::write(&output, source).context("failed to write output file")?;
+                info!("Wrote disassembly to \"{}\"", output.display());
+            }
+            None => print!("{source}"),
+        }
+        return Ok(());
+    }
+
     let mut src_str: String = String::new();
     reader.read_to_string(&mut src_str)?;
 

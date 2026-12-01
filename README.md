@@ -43,9 +43,19 @@ Arguments:
 Options:
   -b, --binary                 Output as Wave2 binary format
       --binary-version <VER>   Binary format version to produce (requires --binary), valid values are: v1, v2 [default: v2]
+  -d, --decompile              Disassemble a Wave2 binary or whitespace-separated hex words into assembly
   -o, --output <OUTPUT>        Output file path, only logs to stdout if not set
   -l, --log-level <LOG_LEVEL>  Log level, valid values are: OFF, ERROR, WARN, INFO, DEBUG, TRACE [default: WARN]
   -h, --help                   Print help
+```
+
+### Decompiling
+
+`-d` reads a Wave2 binary (detected by the `MWvm` magic) or hex words from the input (a file, or stdin when no input is given) and prints assembly that reassembles to the same words. Hex words may be separated by whitespace and may contain `;` comments. Banks are emitted as `.bank N` sections. Words that have no unambiguous instruction form are emitted as raw `!xxxx` words, which the assembler accepts as literal words.
+
+```
+waveasm -d program.bin -o program.wave
+printf '0fd6 0000' | waveasm -d
 ```
 
 <a name="binary-formats"></a>

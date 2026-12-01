@@ -1,6 +1,6 @@
 //! Construction of Wave2 binary files from assembled programs.
 
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use crate::AssembledProgram;
 
@@ -73,6 +73,117 @@ pub enum BinaryError {
     },
     #[error("binary {version} cannot store banks")]
     BanksUnsupported { version: BinaryVersion },
+    #[error("invalid binary: {0}")]
+    Malformed(String),
+}
+
+impl TryFrom<u8> for BlockType {
+    type Error = BinaryError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0x01 => Ok(BlockType::Memory),
+            0x02 => Ok(BlockType::Code),
+            0x03 => Ok(BlockType::Bank),
+            other => Err(BinaryError::Malformed(format!(
+                "unknown block type 0x{other:02x}"
+            ))),
+        }
+    }
+}
+
+/// Parses a Wave2 binary file produced by [`build_binary`], in either format version.
+pub fn parse_binary(bytes: &[u8]) -> Result<AssembledProgram, BinaryError> {
+    if bytes.len() < 5 || &bytes[..4] != MAGIC {
+        return Err(BinaryError::Malformed("missing MWvm magic".to_owned()));
+    }
+    match bytes[4] {
+        1 => parse_v1(bytes),
+        2 => parse_v2(&bytes[5..]),
+        other => Err(BinaryError::Malformed(format!(
+            "unknown binary version {other}"
+        ))),
+    }
+}
+
+fn words_from_bytes(data: &[u8]) -> Result<Vec<u16>, BinaryError> {
+    if data.len() % 2 != 0 {
+        return Err(BinaryError::Malformed(
+            "word data has an odd number of bytes".to_owned(),
+        ));
+    }
+    Ok(data
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect())
+}
+
+fn parse_v1(bytes: &[u8]) -> Result<AssembledProgram, BinaryError> {
+    if bytes.len() < 7 {
+        return Err(BinaryError::Malformed("truncated v1 header".to_owned()));
+    }
+    let header_len = bytes[5] as usize;
+    let code_offset = bytes[6] as usize;
+    if header_len > code_offset || code_offset > bytes.len() {
+        return Err(BinaryError::Malformed(
+            "v1 header offsets are out of range".to_owned(),
+        ));
+    }
+    Ok(AssembledProgram {
+        memory: words_from_bytes(&bytes[header_len..code_offset])?,
+        code: words_from_bytes(&bytes[code_offset..])?,
+        banks: BTreeMap::new(),
+        source_map: BTreeMap::new(),
+    })
+}
+
+fn parse_v2(mut blocks: &[u8]) -> Result<AssembledProgram, BinaryError> {
+    let mut program = AssembledProgram {
+        memory: Vec::new(),
+        code: Vec::new(),
+        banks: BTreeMap::new(),
+        source_map: BTreeMap::new(),
+    };
+    let mut seen_memory = false;
+    let mut seen_code = false;
+    while !blocks.is_empty() {
+        if blocks.len() < 5 {
+            return Err(BinaryError::Malformed("truncated block header".to_owned()));
+        }
+        let kind = BlockType::try_from(blocks[0])?;
+        let length = u32::from_be_bytes([blocks[1], blocks[2], blocks[3], blocks[4]]) as usize;
+        let data = blocks[5..]
+            .get(..length)
+            .ok_or_else(|| BinaryError::Malformed("block exceeds the end of the file".to_owned()))?;
+        blocks = &blocks[5 + length..];
+        match kind {
+            BlockType::Memory => {
+                if seen_memory {
+                    return Err(BinaryError::Malformed("duplicate memory block".to_owned()));
+                }
+                seen_memory = true;
+                program.memory = words_from_bytes(data)?;
+            }
+            BlockType::Code => {
+                if seen_code {
+                    return Err(BinaryError::Malformed("duplicate code block".to_owned()));
+                }
+                seen_code = true;
+                program.code = words_from_bytes(data)?;
+            }
+            BlockType::Bank => {
+                if data.len() < 2 {
+                    return Err(BinaryError::Malformed("bank block has no bank id".to_owned()));
+                }
+                let bank = u16::from_be_bytes([data[0], data[1]]);
+                if program.banks.contains_key(&bank) {
+                    return Err(BinaryError::Malformed(format!("duplicate bank {bank}")));
+                }
+                program.banks.insert(bank, words_from_bytes(&data[2..])?);
+            }
+        }
+    }
+    Ok(program)
 }
 
 /// Builds the binary representation of `program` in the given format `version`.
